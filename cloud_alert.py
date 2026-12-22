@@ -10,8 +10,6 @@ from pathlib import Path
 
 PORTFOLIO_PATH = Path(__file__).resolve().parent.parent / "portfolio.json"
 
-TWSE_WARRANT_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap37_L"
-TPEX_WARRANT_URL = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issuing"
 MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
@@ -60,7 +58,7 @@ def parse_float(v):
         return None
 
 
-def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> list[float]:
+def fetch_prev4_closes(market: str, code: str, today_tpe: datetime.date) -> list[float]:
     """取得不含今日的最近 4 個交易日收盤價（由舊到新）。"""
     closes: list[float] = []
     year, month = today_tpe.year, today_tpe.month
@@ -74,7 +72,7 @@ def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> 
     for y, m in reversed(months_to_check):
         if market == "tse":
             date_param = f"{y}{m:02d}01"
-            url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={date_param}&stockNo={stock_id}"
+            url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={date_param}&stockNo={code}"
             data = http_get_json(url, timeout=15)
             for row in data.get("data", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
@@ -87,7 +85,7 @@ def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> 
                     closes.append(c)
         else:
             tw_y = y - 1911
-            url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={tw_y}/{m:02d}&stkno={stock_id}"
+            url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={tw_y}/{m:02d}&stkno={code}"
             data = http_get_json(url, timeout=15)
             rows = data.get("aaData", []) if isinstance(data, dict) else []
             for row in rows:
@@ -101,25 +99,6 @@ def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> 
                     closes.append(c)
 
     return closes[-4:]
-
-
-def build_warrant_index() -> dict:
-    index = {}
-    for mkt, url in [("tse", TWSE_WARRANT_URL), ("otc", TPEX_WARRANT_URL)]:
-        try:
-            rows = http_get_json(url, timeout=20)
-            if not isinstance(rows, list):
-                continue
-            for r in rows:
-                if not isinstance(r, dict):
-                    continue
-                code = str(r.get("權證代號") or r.get("Code") or r.get("WarrantCode") or "").strip()
-                name = str(r.get("權證名稱") or r.get("Name") or r.get("WarrantName") or "").strip()
-                if code and name:
-                    index[name] = (mkt, code)
-        except Exception as exc:
-            print(f"[warn] {mkt} warrant list fetch skipped: {exc}", file=sys.stderr)
-    return index
 
 
 def fetch_quotes(targets: list[tuple[str, str]]) -> dict:
@@ -184,40 +163,17 @@ def main() -> int:
         return 0
 
     portfolio = load_portfolio()
-    need_warrant_lookup = any(
-        (p.get("target_warrant_name") or "").strip() and not (p.get("warrant_id") or "").strip()
-        for p in portfolio
-    )
-    w_index = build_warrant_index() if need_warrant_lookup else {}
 
-    targets = [(p["stock_market"], str(p["stock_id"]).strip()) for p in portfolio]
-    resolved = {}
-    warnings = []
-
-    for p in portfolio:
-        wname = (p.get("target_warrant_name") or "").strip()
-        wid = str(p.get("warrant_id") or "").strip()
-        wmkt = str(p.get("warrant_market") or "tse").strip()
-        key = wid or wname
-        if not key:
-            continue
-
-        if wid:
-            resolved[key] = ("direct", wmkt, wid)
-            targets.append((wmkt, wid))
-        elif wname in w_index:
-            mkt, code = w_index[wname]
-            resolved[key] = ("exact", mkt, code)
+    targets = []
+    for item in portfolio:
+        code = str(item.get("id") or "").strip()
+        mkt = str(item.get("market") or "tse").strip()
+        if code:
             targets.append((mkt, code))
-        else:
-            fuzzy = next(((v[0], v[1], k) for k, v in w_index.items() if wname in k), None)
-            if fuzzy:
-                resolved[key] = (f"fuzzy:{fuzzy[2]}", fuzzy[0], fuzzy[1])
-                targets.append((fuzzy[0], fuzzy[1]))
-                warnings.append(f"權証模糊命中：{wname} -> {fuzzy[2]} ({fuzzy[1]})")
-            else:
-                resolved[key] = ("not_found", "", "")
-                warnings.append(f"權証未命中（查無代號）：{wname}")
+        uid = str(item.get("underlying_id") or "").strip()
+        umkt = str(item.get("underlying_market") or mkt).strip()
+        if uid:
+            targets.append((umkt, uid))
 
     try:
         quotes = fetch_quotes(targets)
@@ -230,72 +186,92 @@ def main() -> int:
         print("No intraday timestamp (likely holiday), skip.")
         return 0
 
+    ma5_cache: dict[tuple[str, str], tuple[float | None, str | None]] = {}
+
+    def get_ma5(mkt: str, code: str, price: float | None):
+        if price is None:
+            return None, "無成交價"
+        cache_key = (mkt, code)
+        if cache_key in ma5_cache:
+            ma5, err = ma5_cache[cache_key]
+            return ma5, err
+        try:
+            if ma5_cache:
+                time.sleep(0.35)
+            prev4 = fetch_prev4_closes(mkt, code, now.date())
+            if len(prev4) == 4:
+                ma5 = (sum(prev4) + price) / 5.0
+                ma5_cache[cache_key] = (ma5, None)
+                return ma5, None
+            err = f"歷史收盤不足 4 日（取得 {len(prev4)} 筆）"
+            ma5_cache[cache_key] = (None, err)
+            return None, err
+        except Exception as exc:
+            err = f"5MA 計算失敗：{exc}"
+            ma5_cache[cache_key] = (None, err)
+            return None, err
+
     lines = []
     high_alert = False
     missing_quotes = []
 
-    for idx, p in enumerate(portfolio):
-        sid = str(p["stock_id"]).strip()
-        sname = p.get("stock_name") or sid
-        smkt = p.get("stock_market", "tse")
-        sq = quotes.get(sid)
-        ma5_note = ""
-
-        if not sq:
-            missing_quotes.append(f"{sname}({sid})")
-            s_txt = "查無報價"
-        else:
-            sp, spct = sq.get("price"), sq.get("pct")
-            s_txt = f"{sp:.2f} ({spct:+.2f}%)" if sp is not None and spct is not None else "無成交"
-            if spct is not None and abs(spct) >= float(p.get("alert_pct", 999)):
-                s_txt += " ⚡"
-                high_alert = True
-
-            if sp is not None:
-                try:
-                    if idx > 0:
-                        time.sleep(0.35)
-                    prev4 = fetch_prev4_closes(smkt, sid, now.date())
-                    if len(prev4) == 4:
-                        ma5 = (sum(prev4) + sp) / 5.0
-                        diff_pct = (sp - ma5) / ma5 * 100.0
-                        if sp < ma5:
-                            ma5_note = f" | 5MA:{ma5:.2f} 🔻破線({diff_pct:+.2f}%)"
-                            if p.get("alert_below_5ma", True):
-                                high_alert = True
-                        else:
-                            ma5_note = f" | 5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
-                    else:
-                        warnings.append(f"{sname} 歷史收盤不足 4 日（取得 {len(prev4)} 筆）")
-                except Exception as ma_exc:
-                    warnings.append(f"{sname} 5MA 計算失敗：{ma_exc}")
-
-        wname = (p.get("target_warrant_name") or "").strip()
-        wid = str(p.get("warrant_id") or "").strip()
-        key = wid or wname
-        if not key:
-            lines.append(f"• {sname} {s_txt}{ma5_note}")
+    for item in portfolio:
+        itype = str(item.get("type") or "stock").strip().lower()
+        code = str(item.get("id") or "").strip()
+        mkt = str(item.get("market") or "tse").strip()
+        name = str(item.get("name") or "").strip()
+        if not code:
             continue
 
-        status, _, wcode = resolved.get(key, ("not_found", "", ""))
-        label = wname or wid
-        if status == "not_found":
-            w_txt = "查無代號"
-        else:
-            wq = quotes.get(wcode)
-            if not wq:
-                missing_quotes.append(f"{label}({wcode})")
-                w_txt = "查無報價"
+        q = quotes.get(code)
+        tag = "權" if itype == "warrant" else "股"
+        if not q:
+            missing_quotes.append(f"{name or code}({code})")
+            lines.append(f"• [{tag}] {name or code}({code})：查無報價")
+            continue
+
+        display_name = name or q.get("name") or code
+        price, pct = q.get("price"), q.get("pct")
+        txt = f"{price:.2f} ({pct:+.2f}%)" if price is not None and pct is not None else "無成交"
+
+        alert_pct = item.get("alert_pct")
+        if pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct):
+            txt += " ⚡"
+            high_alert = True
+
+        ma5_note = ""
+        want_5ma = bool(item.get("alert_below_5ma", itype == "stock"))
+        if want_5ma:
+            if itype == "warrant" and str(item.get("underlying_id") or "").strip():
+                uid = str(item["underlying_id"]).strip()
+                umkt = str(item.get("underlying_market") or mkt).strip()
+                uq = quotes.get(uid)
+                up = uq.get("price") if uq else None
+                ma5, err = get_ma5(umkt, uid, up)
+                if ma5 is not None and up is not None:
+                    diff_pct = (up - ma5) / ma5 * 100.0
+                    if up < ma5:
+                        ma5_note = f" | 現股5MA:{ma5:.2f} 🔻破線({diff_pct:+.2f}%)"
+                        high_alert = True
+                    else:
+                        ma5_note = f" | 現股5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
+                elif err:
+                    warnings.append(f"{display_name}(標的 {uid}) {err}")
             else:
-                wp, wpct = wq.get("price"), wq.get("pct")
-                w_txt = f"{wp:.2f} ({wpct:+.2f}%)" if wp is not None and wpct is not None else "無成交"
-                if wq.get("name") and not wname:
-                    label = f"{wq['name']}({wcode})"
-                elif status.startswith("fuzzy:"):
-                    w_txt += f" [近似:{status.split(':', 1)[1]}]"
+                ma5, err = get_ma5(mkt, code, price)
+                if ma5 is not None and price is not None:
+                    diff_pct = (price - ma5) / ma5 * 100.0
+                    if price < ma5:
+                        ma5_note = f" | 5MA:{ma5:.2f} 🔻破線({diff_pct:+.2f}%)"
+                        high_alert = True
+                    else:
+                        ma5_note = f" | 5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
+                elif err:
+                    warnings.append(f"{display_name} {err}")
 
-        lines.append(f"• {sname} {s_txt}{ma5_note}\n  └ {label}：{w_txt}")
+        lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_note}")
 
+    warnings = []
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
 
