@@ -2,6 +2,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -57,6 +58,48 @@ def parse_float(v):
         return float(s)
     except ValueError:
         return None
+
+
+def infer_type(code: str, raw_type: str | None) -> str:
+    if raw_type and str(raw_type).strip():
+        return str(raw_type).strip().lower()
+    c = code.strip().lower()
+    if c == "t00":
+        return "index"
+    if re.fullmatch(r"0[3-8]\d{4}", c):
+        return "warrant"
+    return "stock"
+
+
+def normalize_portfolio(raw_list: list) -> list[dict]:
+    normalized = []
+    for entry in raw_list:
+        if isinstance(entry, str):
+            code = entry.strip()
+            if not code:
+                continue
+            item = {"id": code, "name": ""}
+        elif isinstance(entry, dict):
+            item = dict(entry)
+            code = str(item.get("id") or item.get("code") or item.get("stockNo") or "").strip()
+            if not code:
+                continue
+            item["id"] = code
+        else:
+            continue
+
+        itype = infer_type(code, item.get("type"))
+        item["type"] = itype
+        item["name"] = str(item.get("name") or "").strip()
+        explicit_mkt = str(item.get("market") or "").strip().lower()
+        item["_explicit_market"] = explicit_mkt in ("tse", "otc")
+        item["market"] = explicit_mkt if item["_explicit_market"] else ("tse" if itype == "index" else "")
+        item.setdefault("alert_pct", 1.5 if itype != "warrant" else 5.0)
+        item.setdefault("alert_below_5ma", itype in ("stock", "index"))
+        item.setdefault("alert_above_boll", itype in ("stock", "index"))
+        item.setdefault("boll_k", 2.0)
+        normalized.append(item)
+    return normalized
 
 
 def fetch_prev_closes(
@@ -136,18 +179,45 @@ def calc_upper_boll(prev19: list[float], price: float, k: float = 2.0) -> tuple[
     return mid, upper
 
 
-def fetch_quotes(targets: list[tuple[str, str]]) -> dict:
-    dedup = list(dict.fromkeys((m, c) for m, c in targets if m and c))
+def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
+    """回傳 (quotes_by_code, resolved_market_by_code)。未指定 market 時自動嘗試 tse 與 otc。"""
+    channels: list[tuple[str, str, str]] = []
+    for item in portfolio:
+        code = str(item["id"]).strip()
+        itype = item["type"]
+        if item["_explicit_market"] and item["market"]:
+            channels.append((item["market"], code, code))
+        elif itype == "index" and code.lower() == "t00":
+            channels.append(("tse", code, code))
+        else:
+            channels.append(("tse", code, code))
+            channels.append(("otc", code, code))
+
+        uid = str(item.get("underlying_id") or "").strip()
+        if uid:
+            umkt = str(item.get("underlying_market") or "").strip().lower()
+            if umkt in ("tse", "otc"):
+                channels.append((umkt, uid, uid))
+            else:
+                channels.append(("tse", uid, uid))
+                channels.append(("otc", uid, uid))
+
+    dedup = list(dict.fromkeys((m, c) for m, c, _ in channels if m and c))
     if not dedup:
-        return {}
+        return {}, {}
+
     ex_ch = "|".join(f"{m}_{c}.tw" for m, c in dedup)
     url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch={ex_ch}"
     data = http_get_json(url, headers=MIS_HEADERS, timeout=15)
     if not isinstance(data, dict) or "msgArray" not in data:
         raise RuntimeError("MIS 回傳缺少 msgArray 欄位")
-    out = {}
+
+    quotes: dict[str, dict] = {}
+    resolved_mkt: dict[str, str] = {}
+
     for row in data.get("msgArray", []):
         code = str(row.get("c") or "").strip()
+        ex = str(row.get("ex") or "").strip().lower()
         if not code:
             continue
         price = parse_float(row.get("z"))
@@ -157,13 +227,23 @@ def fetch_quotes(targets: list[tuple[str, str]]) -> dict:
             price = (b + a) / 2 if (b is not None and a is not None) else (b if b is not None else a)
         prev = parse_float(row.get("y"))
         pct = ((price - prev) / prev * 100.0) if (price is not None and prev) else None
-        out[code] = {
-            "name": str(row.get("n") or "").strip(),
-            "price": price,
-            "pct": pct,
-            "time": str(row.get("t") or "").strip(),
-        }
-    return out
+        t_str = str(row.get("t") or "").strip()
+        name = str(row.get("n") or "").strip()
+
+        existing = quotes.get(code)
+        # 優先保留有成交價或有時間戳記的市場結果
+        score_new = (1 if price is not None else 0, 1 if t_str else 0)
+        score_old = (
+            (1 if existing.get("price") is not None else 0, 1 if existing.get("time") else 0)
+            if existing
+            else (-1, -1)
+        )
+        if score_new >= score_old:
+            quotes[code] = {"name": name, "price": price, "pct": pct, "time": t_str}
+            if ex in ("tse", "otc"):
+                resolved_mkt[code] = ex
+
+    return quotes, resolved_mkt
 
 
 def send_telegram(text: str, silent: bool = False) -> None:
@@ -198,22 +278,11 @@ def main() -> int:
         print("Weekend, skip.")
         return 0
 
-    portfolio = load_portfolio()
+    portfolio = normalize_portfolio(load_portfolio())
     print(f"[info] Loaded {len(portfolio)} items from {PORTFOLIO_PATH.name}, slot={slot}, manual={is_manual}")
 
-    targets = []
-    for item in portfolio:
-        code = str(item.get("id") or "").strip()
-        mkt = str(item.get("market") or "tse").strip()
-        if code:
-            targets.append((mkt, code))
-        uid = str(item.get("underlying_id") or "").strip()
-        umkt = str(item.get("underlying_market") or mkt).strip()
-        if uid:
-            targets.append((umkt, uid))
-
     try:
-        quotes = fetch_quotes(targets)
+        quotes, resolved_mkt = fetch_quotes_auto(portfolio)
     except Exception as exc:
         err_msg = f"🚨 台股查價失敗・{slot}（{now.strftime('%Y-%m-%d %H:%M')}）\n原因：{exc}"
         send_telegram(err_msg, silent=False)
@@ -226,12 +295,13 @@ def main() -> int:
     hist_cache: dict[tuple[str, str, str], tuple[list[float], str | None]] = {}
 
     def get_history(mkt: str, code: str, need_count: int, itype: str = "stock") -> tuple[list[float], str | None]:
-        cache_key = (itype, mkt, code)
+        eff_mkt = mkt or resolved_mkt.get(code) or "tse"
+        cache_key = (itype, eff_mkt, code)
         if cache_key not in hist_cache:
             try:
                 if hist_cache:
                     time.sleep(0.4)
-                closes = fetch_prev_closes(mkt, code, now.date(), count=19, itype=itype)
+                closes = fetch_prev_closes(eff_mkt, code, now.date(), count=19, itype=itype)
                 hist_cache[cache_key] = (closes, None)
             except Exception as exc:
                 hist_cache[cache_key] = ([], f"歷史收盤抓取失敗：{exc}")
@@ -249,12 +319,10 @@ def main() -> int:
     missing_quotes = []
 
     for item in portfolio:
-        itype = str(item.get("type") or "stock").strip().lower()
-        code = str(item.get("id") or "").strip()
-        mkt = str(item.get("market") or "tse").strip()
-        name = str(item.get("name") or "").strip()
-        if not code:
-            continue
+        itype = item["type"]
+        code = item["id"]
+        mkt = item["market"] or resolved_mkt.get(code) or "tse"
+        name = item["name"]
 
         q = quotes.get(code)
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
@@ -277,7 +345,6 @@ def main() -> int:
         boll_k = float(item.get("boll_k", 2.0))
 
         ma5_val = None
-        ma5_err = None
         hist_19 = []
         hist_err = None
 
@@ -295,9 +362,9 @@ def main() -> int:
         tech_notes = []
         triggered = False
 
-        if (want_5ma or want_boll) and itype == "warrant" and str(item.get("underlying_id") or "").strip():
-            uid = str(item["underlying_id"]).strip()
-            umkt = str(item.get("underlying_market") or mkt).strip()
+        uid = str(item.get("underlying_id") or "").strip()
+        if (want_5ma or want_boll) and itype == "warrant" and uid:
+            umkt = str(item.get("underlying_market") or resolved_mkt.get(uid) or "tse").strip()
             uq = quotes.get(uid)
             up = uq.get("price") if uq else None
             if up is not None:
@@ -322,7 +389,7 @@ def main() -> int:
                                 tech_notes.append(f"現股上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                                 triggered = True
                                 high_alert = True
-        elif (want_5ma or want_boll) and not hist_err:
+        elif (want_5ma or want_boll) and itype in ("stock", "index") and not hist_err:
             if want_5ma and ma5_val is not None:
                 diff5 = (price - ma5_val) / ma5_val * 100.0
                 if price < ma5_val:
