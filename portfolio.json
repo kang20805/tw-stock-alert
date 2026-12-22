@@ -1,8 +1,8 @@
 [
   {
-    "type": "stock",
-    "id": "TSE",
-    "name": "大盤",
+    "type": "index",
+    "id": "t00",
+    "name": "加權指數",
     "market": "tse",
     "alert_pct": 1.5,
     "alert_below_5ma": true
