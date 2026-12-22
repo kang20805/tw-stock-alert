@@ -2,22 +2,13 @@ import datetime
 import json
 import os
 import sys
+import time
 import traceback
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-PORTFOLIO = [
-    {
-        "stock_id": "2330",
-        "stock_name": "台積電",
-        "stock_market": "tse",
-        "target_warrant_name": "台積電群益63購01",
-        "warrant_id": "",
-        "warrant_market": "tse",
-        "alert_pct": 1.5,
-        "alert_below_5ma": True,  # 現股低於五日線時觸發響鈴告警
-    },
-]
+PORTFOLIO_PATH = Path(__file__).resolve().parent.parent / "portfolio.json"
 
 TWSE_WARRANT_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap37_L"
 TPEX_WARRANT_URL = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issuing"
@@ -25,6 +16,15 @@ MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
 }
+
+
+def load_portfolio() -> list[dict]:
+    if not PORTFOLIO_PATH.exists():
+        raise RuntimeError(f"找不到設定檔：{PORTFOLIO_PATH}")
+    data = json.loads(PORTFOLIO_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("portfolio.json 格式錯誤或清單為空（最外層必須是 [...] 陣列）")
+    return data
 
 
 def detect_slot(now_tpe: datetime.datetime) -> str:
@@ -42,7 +42,10 @@ def detect_slot(now_tpe: datetime.datetime) -> str:
 def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        return json.loads(raw)
 
 
 def parse_float(v):
@@ -60,7 +63,6 @@ def parse_float(v):
 def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> list[float]:
     """取得不含今日的最近 4 個交易日收盤價（由舊到新）。"""
     closes: list[float] = []
-    # 往前最多查 2 個月份，避免月初交易日不足 4 天
     year, month = today_tpe.year, today_tpe.month
     months_to_check = [(year, month)]
     prev_m = month - 1 if month > 1 else 12
@@ -84,7 +86,6 @@ def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> 
                 if c is not None:
                     closes.append(c)
         else:
-            # 櫃買個股日成交資訊（民國年/月）
             tw_y = y - 1911
             url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={tw_y}/{m:02d}&stkno={stock_id}"
             data = http_get_json(url, timeout=15)
@@ -102,14 +103,12 @@ def fetch_prev4_closes(market: str, stock_id: str, today_tpe: datetime.date) -> 
     return closes[-4:]
 
 
-def build_warrant_index() -> tuple[dict, list[str]]:
+def build_warrant_index() -> dict:
     index = {}
-    errors = []
     for mkt, url in [("tse", TWSE_WARRANT_URL), ("otc", TPEX_WARRANT_URL)]:
         try:
             rows = http_get_json(url, timeout=20)
             if not isinstance(rows, list):
-                errors.append(f"{mkt} 權証清單格式異常")
                 continue
             for r in rows:
                 if not isinstance(r, dict):
@@ -119,8 +118,8 @@ def build_warrant_index() -> tuple[dict, list[str]]:
                 if code and name:
                     index[name] = (mkt, code)
         except Exception as exc:
-            errors.append(f"{mkt} 權証清單抓取失敗：{exc}")
-    return index, errors
+            print(f"[warn] {mkt} warrant list fetch skipped: {exc}", file=sys.stderr)
+    return index
 
 
 def fetch_quotes(targets: list[tuple[str, str]]) -> dict:
@@ -184,31 +183,40 @@ def main() -> int:
         print("Weekend, skip.")
         return 0
 
-    w_index, list_errors = build_warrant_index()
-    targets = [(p["stock_market"], p["stock_id"]) for p in PORTFOLIO]
-    resolved = {}
-    warnings = list(list_errors)
+    portfolio = load_portfolio()
+    need_warrant_lookup = any(
+        (p.get("target_warrant_name") or "").strip() and not (p.get("warrant_id") or "").strip()
+        for p in portfolio
+    )
+    w_index = build_warrant_index() if need_warrant_lookup else {}
 
-    for p in PORTFOLIO:
+    targets = [(p["stock_market"], str(p["stock_id"]).strip()) for p in portfolio]
+    resolved = {}
+    warnings = []
+
+    for p in portfolio:
         wname = (p.get("target_warrant_name") or "").strip()
-        if not wname:
+        wid = str(p.get("warrant_id") or "").strip()
+        wmkt = str(p.get("warrant_market") or "tse").strip()
+        key = wid or wname
+        if not key:
             continue
-        if wname in w_index:
+
+        if wid:
+            resolved[key] = ("direct", wmkt, wid)
+            targets.append((wmkt, wid))
+        elif wname in w_index:
             mkt, code = w_index[wname]
-            resolved[wname] = ("exact", mkt, code)
+            resolved[key] = ("exact", mkt, code)
             targets.append((mkt, code))
         else:
             fuzzy = next(((v[0], v[1], k) for k, v in w_index.items() if wname in k), None)
             if fuzzy:
-                resolved[wname] = (f"fuzzy:{fuzzy[2]}", fuzzy[0], fuzzy[1])
+                resolved[key] = (f"fuzzy:{fuzzy[2]}", fuzzy[0], fuzzy[1])
                 targets.append((fuzzy[0], fuzzy[1]))
                 warnings.append(f"權証模糊命中：{wname} -> {fuzzy[2]} ({fuzzy[1]})")
-            elif p.get("warrant_id"):
-                resolved[wname] = ("fallback", p.get("warrant_market", "tse"), str(p["warrant_id"]).strip())
-                targets.append((p.get("warrant_market", "tse"), str(p["warrant_id"]).strip()))
-                warnings.append(f"權証未命中，改用備援代號：{wname} -> {p['warrant_id']}")
             else:
-                resolved[wname] = ("not_found", "", "")
+                resolved[key] = ("not_found", "", "")
                 warnings.append(f"權証未命中（查無代號）：{wname}")
 
     try:
@@ -226,11 +234,15 @@ def main() -> int:
     high_alert = False
     missing_quotes = []
 
-    for p in PORTFOLIO:
-        sq = quotes.get(p["stock_id"])
+    for idx, p in enumerate(portfolio):
+        sid = str(p["stock_id"]).strip()
+        sname = p.get("stock_name") or sid
+        smkt = p.get("stock_market", "tse")
+        sq = quotes.get(sid)
         ma5_note = ""
+
         if not sq:
-            missing_quotes.append(f"{p['stock_name']}({p['stock_id']})")
+            missing_quotes.append(f"{sname}({sid})")
             s_txt = "查無報價"
         else:
             sp, spct = sq.get("price"), sq.get("pct")
@@ -239,10 +251,11 @@ def main() -> int:
                 s_txt += " ⚡"
                 high_alert = True
 
-            # 計算盤中即時 5MA
             if sp is not None:
                 try:
-                    prev4 = fetch_prev4_closes(p["stock_market"], p["stock_id"], now.date())
+                    if idx > 0:
+                        time.sleep(0.35)
+                    prev4 = fetch_prev4_closes(smkt, sid, now.date())
                     if len(prev4) == 4:
                         ma5 = (sum(prev4) + sp) / 5.0
                         diff_pct = (sp - ma5) / ma5 * 100.0
@@ -253,29 +266,35 @@ def main() -> int:
                         else:
                             ma5_note = f" | 5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
                     else:
-                        warnings.append(f"{p['stock_name']} 歷史收盤不足 4 日（取得 {len(prev4)} 筆）")
+                        warnings.append(f"{sname} 歷史收盤不足 4 日（取得 {len(prev4)} 筆）")
                 except Exception as ma_exc:
-                    warnings.append(f"{p['stock_name']} 5MA 計算失敗：{ma_exc}")
+                    warnings.append(f"{sname} 5MA 計算失敗：{ma_exc}")
 
         wname = (p.get("target_warrant_name") or "").strip()
-        status, _, wcode = resolved.get(wname, ("not_found", "", ""))
+        wid = str(p.get("warrant_id") or "").strip()
+        key = wid or wname
+        if not key:
+            lines.append(f"• {sname} {s_txt}{ma5_note}")
+            continue
+
+        status, _, wcode = resolved.get(key, ("not_found", "", ""))
+        label = wname or wid
         if status == "not_found":
             w_txt = "查無代號"
         else:
             wq = quotes.get(wcode)
             if not wq:
-                missing_quotes.append(f"{wname}({wcode})")
+                missing_quotes.append(f"{label}({wcode})")
                 w_txt = "查無報價"
             else:
                 wp, wpct = wq.get("price"), wq.get("pct")
                 w_txt = f"{wp:.2f} ({wpct:+.2f}%)" if wp is not None and wpct is not None else "無成交"
-                if status.startswith("fuzzy:"):
+                if wq.get("name") and not wname:
+                    label = f"{wq['name']}({wcode})"
+                elif status.startswith("fuzzy:"):
                     w_txt += f" [近似:{status.split(':', 1)[1]}]"
-                elif wq.get("name") and wq["name"] != wname:
-                    w_txt += f" [實:{wq['name']}]"
-                    warnings.append(f"權証名稱差異：{wname} -> 實際 {wq['name']}")
 
-        lines.append(f"• {p['stock_name']} {s_txt}{ma5_note}\n  └ {wname or '未指定'}：{w_txt}")
+        lines.append(f"• {sname} {s_txt}{ma5_note}\n  └ {label}：{w_txt}")
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
