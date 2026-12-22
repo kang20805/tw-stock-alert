@@ -22,9 +22,9 @@ MIS_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
 
-CAPITAL_HEADERS = {
+CMONEY_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Referer": "https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone=3&wcode=083574",
+    "Referer": "https://www.cmoney.tw/finance/",
     "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     "Accept-Encoding": "gzip, deflate",
 }
@@ -143,26 +143,24 @@ def save_expiry_cache(today_tpe: datetime.date, mapping: dict[str, str]) -> None
 
 
 def _extract_label_pairs(html_text: str) -> dict[str, str]:
-    """從 HTML 表格或相鄰標籤萃取 (label -> value)。"""
     pairs: dict[str, str] = {}
     cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", html_text, flags=re.S | re.I)
-    cleaned_cells = [
+    cleaned = [
         re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", c))).strip()
         for c in cells
     ]
-    for i in range(len(cleaned_cells) - 1):
-        k = cleaned_cells[i]
-        v = cleaned_cells[i + 1]
-        if k and v and len(k) <= 30:
+    for i in range(len(cleaned) - 1):
+        k, v = cleaned[i], cleaned[i + 1]
+        if k and v and len(k) <= 24:
             pairs.setdefault(k, v)
     return pairs
 
 
-def fetch_capital_warrant_detail(code: str, zone: int = 3) -> dict:
-    """從群益權證分析頁解析到期日、履約價、隱波與理論/參考價格。"""
+def fetch_cmoney_warrant_detail(code: str) -> dict:
+    """從 CMoney warrantsquery.aspx 解析到期日、剩餘天數與理論價。"""
     debug = (os.environ.get("DEBUG_WARRANT") or "").strip() == "1"
-    url = f"https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone={zone}&wcode={urllib.parse.quote(code)}"
-    raw = http_get_bytes(url, headers=CAPITAL_HEADERS, timeout=15)
+    url = f"https://www.cmoney.tw/finance/warrantsquery.aspx?warrant={urllib.parse.quote(code)}"
+    raw = http_get_bytes(url, headers=CMONEY_HEADERS, timeout=15)
 
     html_text = None
     for enc in ("utf-8", "big5", "cp950"):
@@ -183,71 +181,51 @@ def fetch_capital_warrant_detail(code: str, zone: int = 3) -> dict:
     if debug:
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.S | re.I)
         title = title_m.group(1).strip() if title_m else ""
-        print(f"[debug] {code} zone={zone} len={len(html_text)} title={title!r} snippet={plain[:300]!r}")
+        print(f"[debug] CMoney {code} len={len(html_text)} title={title!r}")
 
     expiry = ""
-    for k, v in pairs.items():
-        if any(t in k for t in ("到期日", "最後交易日", "存續期間迄")):
-            norm = normalize_date_str(v)
+    for k in ("到期日", "最後交易日"):
+        if k in pairs:
+            norm = normalize_date_str(pairs[k])
             if norm:
                 expiry = norm
                 break
-
     if not expiry:
-        for pat in (
-            r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,40}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-            r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,40}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-        ):
-            m = re.search(pat, plain)
-            if m:
-                norm = normalize_date_str(m.group(1))
-                if norm:
-                    expiry = norm
-                    break
+        m = re.search(r"到期日[^0-9]{0,25}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})", plain)
+        if m:
+            expiry = normalize_date_str(m.group(1))
+
+    rem_days_web = None
+    if "剩餘天數" in pairs:
+        m_d = re.search(r"(-?\d+)", pairs["剩餘天數"])
+        if m_d:
+            rem_days_web = int(m_d.group(1))
+    if rem_days_web is None:
+        m = re.search(r"剩餘天數[^0-9-]{0,15}(-?\d+)\s*天", plain)
+        if m:
+            rem_days_web = int(m.group(1))
 
     fair_price = None
-    for k, v in pairs.items():
-        if any(t in k for t in ("理論價", "合理價", "委買委賣均價")):
-            val = parse_float(v)
+    for k in ("理論價", "合理價"):
+        if k in pairs:
+            val = parse_float(pairs[k])
             if val is not None and 0 < val < 500:
                 fair_price = val
                 break
-
     if fair_price is None:
-        m = re.search(r"(?:理論價|合理價|委買委賣均價)[^0-9.]{0,35}(\d+(?:\.\d+)?)", plain)
+        m = re.search(r"理論價[^0-9.]{0,20}(\d+(?:\.\d+)?)", plain)
         if m:
-            val = parse_float(m.group(1))
-            if val is not None and 0 < val < 500:
-                fair_price = val
+            fair_price = parse_float(m.group(1))
 
-    strike = None
-    for k, v in pairs.items():
-        if any(t in k for t in ("履約價", "行使價")):
-            val = parse_float(v)
-            if val is not None and val > 0:
-                strike = val
-                break
-
-    iv = None
-    for k, v in pairs.items():
-        if any(t in k for t in ("隱含波動", "隱波")):
-            val = parse_float(v)
-            if val is not None and 0 < val < 300:
-                iv = val / 100.0 if val > 1.5 else val
-                break
-
-    cr = None
-    for k, v in pairs.items():
-        if any(t in k for t in ("行使比例", "執行比例")):
-            val = parse_float(v)
-            if val is not None and val > 0:
-                cr = val if val <= 1.0 else (1.0 / val)
-                break
-
-    is_put = any(t in plain for t in ("認售", "PUT", "Put")) and ("認購" not in plain)
+    strike = parse_float(pairs.get("履約價"))
+    iv_raw = parse_float(pairs.get("IV") or pairs.get("隱含波動率"))
+    iv = (iv_raw / 100.0 if iv_raw > 1.5 else iv_raw) if iv_raw else None
+    cr = parse_float(pairs.get("行使比例"))
+    is_put = "認售" in plain and "認購" not in plain
 
     return {
         "expiry_date": expiry,
+        "rem_days_web": rem_days_web,
         "fair_price": fair_price,
         "strike": strike,
         "iv": iv,
@@ -279,20 +257,15 @@ def fetch_warrant_info_map(today_tpe: datetime.date, needed_codes: set[str]) -> 
 
     for idx, code in enumerate(sorted(needed_codes)):
         if idx > 0:
-            time.sleep(0.3)
-        best_detail: dict = {}
-        for zone in (3, 1, 2):
-            try:
-                d = fetch_capital_warrant_detail(code, zone=zone)
-                if d.get("expiry_date") or d.get("fair_price") or d.get("strike"):
-                    best_detail = d
-                    break
-            except Exception as exc:
-                print(f"[warn] 群益查詢失敗 ({code}, zone={zone})：{exc}")
-        if best_detail:
-            detail_map[code] = best_detail
-            if best_detail.get("expiry_date"):
-                fetched_expiry[code] = best_detail["expiry_date"]
+            time.sleep(0.35)
+        try:
+            d = fetch_cmoney_warrant_detail(code)
+            if d:
+                detail_map[code] = d
+                if d.get("expiry_date"):
+                    fetched_expiry[code] = d["expiry_date"]
+        except Exception as exc:
+            print(f"[warn] CMoney 查詢失敗 ({code})：{exc}")
 
     still_missing = [c for c in sorted(needed_codes) if c not in fetched_expiry]
     if still_missing:
@@ -335,19 +308,20 @@ def extract_manual_expiry_str(item: dict) -> str:
     return ""
 
 
-def calc_remaining_days(expiry_str: str, today_tpe: datetime.date) -> tuple[int | None, str]:
-    if not expiry_str:
-        return None, "到期:查無"
-    norm = normalize_date_str(expiry_str)
-    if not norm:
-        return None, f"到期:格式錯({expiry_str})"
-    expiry_date = datetime.date.fromisoformat(norm)
-    days = (expiry_date - today_tpe).days
-    if days > 0:
-        return days, f"到期:{expiry_date.strftime('%m/%d')}(剩{days}天)"
-    if days == 0:
-        return 0, f"到期:{expiry_date.strftime('%m/%d')}(今日到期)"
-    return days, f"到期:{expiry_date.strftime('%m/%d')}(已過{abs(days)}天)"
+def calc_remaining_days(expiry_str: str, today_tpe: datetime.date, fallback_days: int | None = None) -> tuple[int | None, str]:
+    if expiry_str:
+        norm = normalize_date_str(expiry_str)
+        if norm:
+            expiry_date = datetime.date.fromisoformat(norm)
+            days = (expiry_date - today_tpe).days
+            if days > 0:
+                return days, f"到期:{expiry_date.strftime('%m/%d')}(剩{days}天)"
+            if days == 0:
+                return 0, f"到期:{expiry_date.strftime('%m/%d')}(今日到期)"
+            return days, f"到期:{expiry_date.strftime('%m/%d')}(已過{abs(days)}天)"
+    if fallback_days is not None:
+        return fallback_days, f"剩{fallback_days}天"
+    return None, "到期:查無"
 
 
 def infer_type(code: str, raw_type: str | None) -> str:
@@ -570,7 +544,7 @@ def main() -> int:
     print(f"[info] Loaded {len(portfolio)} items from {PORTFOLIO_PATH.name}, slot={slot}, manual={is_manual}")
 
     warrant_codes = {str(item["id"]).strip() for item in portfolio if item["type"] == "warrant"}
-    auto_expiry_map, capital_detail_map = fetch_warrant_info_map(today_tpe, warrant_codes)
+    auto_expiry_map, cmoney_detail_map = fetch_warrant_info_map(today_tpe, warrant_codes)
 
     try:
         quotes, resolved_mkt = fetch_quotes_auto(portfolio)
@@ -615,11 +589,15 @@ def main() -> int:
         mkt = item["market"] or resolved_mkt.get(code) or "tse"
         name = item["name"]
 
+        cm_detail = cmoney_detail_map.get(code) or {}
         eff_expiry = auto_expiry_map.get(code) or item.get("expiry_date", "")
-        rem_days, rem_text = calc_remaining_days(eff_expiry, today_tpe) if itype == "warrant" else (None, "")
+        rem_days, rem_text = (
+            calc_remaining_days(eff_expiry, today_tpe, fallback_days=cm_detail.get("rem_days_web"))
+            if itype == "warrant"
+            else (None, "")
+        )
 
         q = quotes.get(code)
-        cap_detail = capital_detail_map.get(code) or {}
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
 
         uid = str(item.get("underlying_id") or "").strip()
@@ -627,13 +605,13 @@ def main() -> int:
         spot_price = uq.get("price") if uq else None
         spot_str = f" | 現股:{spot_price:.2f}" if (itype == "warrant" and spot_price is not None) else ""
 
-        fair_price = cap_detail.get("fair_price")
+        fair_price = cm_detail.get("fair_price")
         if itype == "warrant" and fair_price is None:
-            strike = parse_float(item.get("strike_price")) or cap_detail.get("strike")
-            cr = parse_float(item.get("exercise_ratio")) or cap_detail.get("cr") or 1.0
-            vol = cap_detail.get("iv") or 0.35
+            strike = parse_float(item.get("strike_price")) or cm_detail.get("strike")
+            cr = parse_float(item.get("exercise_ratio")) or cm_detail.get("cr") or 1.0
+            vol = cm_detail.get("iv") or 0.35
             if spot_price and strike and rem_days and rem_days > 0:
-                bs_val = bs_warrant_price(spot_price, strike, rem_days, vol=vol, is_put=bool(cap_detail.get("is_put")))
+                bs_val = bs_warrant_price(spot_price, strike, rem_days, vol=vol, is_put=bool(cm_detail.get("is_put")))
                 if bs_val is not None:
                     fair_price = bs_val * cr
 
@@ -646,9 +624,8 @@ def main() -> int:
 
         display_name = name or q.get("name") or code
         price, pct = q.get("price"), q.get("pct")
-        mid_price = q.get("mid_price")
         if fair_price is None:
-            fair_price = mid_price
+            fair_price = q.get("mid_price")
 
         if price is None:
             if itype == "warrant":
