@@ -1,4 +1,6 @@
+import csv
 import datetime
+import io
 import json
 import math
 import os
@@ -10,12 +12,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-PORTFOLIO_PATH = Path(__file__).resolve().parent.parent / "portfolio.json"
+BASE_DIR = Path(__file__).resolve().parent
+PORTFOLIO_PATH = BASE_DIR.parent / "portfolio.json"
+EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
 
 MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
 }
+
+EXPIRY_KEYS = ("expiry_date", "expire_date", "maturity_date", "due_date", "到期日")
 
 
 def load_portfolio() -> list[dict]:
@@ -39,13 +45,17 @@ def detect_slot(now_tpe: datetime.datetime) -> str:
     return "尾盤"
 
 
-def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
+def http_get_bytes(url: str, headers: dict | None = None, timeout: int = 15) -> bytes:
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace").strip()
-        if not raw:
-            return None
-        return json.loads(raw)
+        return resp.read()
+
+
+def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
+    raw = http_get_bytes(url, headers=headers, timeout=timeout).decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    return json.loads(raw)
 
 
 def parse_float(v):
@@ -58,6 +68,197 @@ def parse_float(v):
         return float(s)
     except ValueError:
         return None
+
+
+def normalize_date_str(raw: str) -> str:
+    """將 YYYY/MM/DD、YYYY-MM-DD、YYYYMMDD 或民國年 YYY/MM/DD 轉為 YYYY-MM-DD。"""
+    s = str(raw or "").strip().replace(".", "-").replace("/", "-")
+    if not s:
+        return ""
+    m = re.fullmatch(r"(\d{4})-?(\d{1,2})-?(\d{1,2})", s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 1911:
+            y += 1911
+        try:
+            return datetime.date(y, mo, d).isoformat()
+        except ValueError:
+            return ""
+    m_roc = re.fullmatch(r"(\d{2,3})-(\d{1,2})-(\d{1,2})", s)
+    if m_roc:
+        y = int(m_roc.group(1)) + 1911
+        mo, d = int(m_roc.group(2)), int(m_roc.group(3))
+        try:
+            return datetime.date(y, mo, d).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def load_expiry_cache(today_tpe: datetime.date, max_age_days: int = 1) -> dict[str, str]:
+    if not EXPIRY_CACHE_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(EXPIRY_CACHE_PATH.read_text(encoding="utf-8"))
+        cached_date = datetime.date.fromisoformat(str(payload.get("date") or ""))
+        if (today_tpe - cached_date).days > max_age_days:
+            return {}
+        items = payload.get("items") or {}
+        return {str(k).strip(): str(v).strip() for k, v in items.items() if v}
+    except Exception:
+        return {}
+
+
+def save_expiry_cache(today_tpe: datetime.date, mapping: dict[str, str]) -> None:
+    try:
+        EXPIRY_CACHE_PATH.write_text(
+            json.dumps({"date": today_tpe.isoformat(), "items": mapping}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        print(f"[warn] 寫入權證到期日快取失敗：{exc}")
+
+
+def _parse_csv_warrant_expiry(raw_bytes: bytes, out_map: dict[str, str]) -> None:
+    text = None
+    for enc in ("big5", "cp950", "utf-8-sig", "utf-8"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        return
+
+    reader = csv.reader(io.StringIO(text))
+    rows = list(reader)
+    if not rows:
+        return
+
+    header_idx = -1
+    code_col = -1
+    exp_col = -1
+    for i, row in enumerate(rows[:25]):
+        joined = [c.strip() for c in row]
+        for j, col in enumerate(joined):
+            if code_col == -1 and any(k in col for k in ("權證代號", "代號", "證券代號")):
+                code_col = j
+            if exp_col == -1 and any(k in col for k in ("到期日", "最後交易日", "存續期間迄")):
+                exp_col = j
+        if code_col != -1 and exp_col != -1:
+            header_idx = i
+            break
+
+    if header_idx == -1:
+        return
+
+    for row in rows[header_idx + 1 :]:
+        if max(code_col, exp_col) >= len(row):
+            continue
+        code = re.sub(r"[^0-9A-Za-z]", "", row[code_col]).strip()
+        if not re.fullmatch(r"0[3-8]\d{4}", code):
+            continue
+        norm_date = normalize_date_str(row[exp_col])
+        if norm_date:
+            out_map[code] = norm_date
+
+
+def fetch_warrant_expiry_map(today_tpe: datetime.date, needed_codes: set[str]) -> dict[str, str]:
+    """自動查詢上市/上櫃權證到期日（先讀快取，缺漏時再抓公開資料）。"""
+    if not needed_codes:
+        return {}
+
+    expiry_map = load_expiry_cache(today_tpe, max_age_days=1)
+    if needed_codes.issubset(expiry_map.keys()):
+        return expiry_map
+
+    fetched: dict[str, str] = dict(expiry_map)
+
+    # 1) TWSE 權證基本資料來源嘗試（CSV / OpenAPI）
+    twse_urls = [
+        "https://www.twse.com.tw/ch/trading/exchange/warrant/warrant_csv.php",
+        "https://openapi.twse.com.tw/v1/opendata/t187ap37_L",
+    ]
+    for url in twse_urls:
+        try:
+            raw = http_get_bytes(url, timeout=15)
+            stripped = raw.lstrip()
+            if stripped.startswith(b"[") or stripped.startswith(b"{"):
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(data, list):
+                    for row in data:
+                        if not isinstance(row, dict):
+                            continue
+                        code = str(row.get("權證代號") or row.get("Code") or "").strip()
+                        raw_exp = (
+                            row.get("最後交易日")
+                            or row.get("到期日")
+                            or row.get("存續期間迄日")
+                            or row.get("MaturityDate")
+                            or ""
+                        )
+                        norm = normalize_date_str(str(raw_exp))
+                        if code and norm:
+                            fetched[code] = norm
+            else:
+                _parse_csv_warrant_expiry(raw, fetched)
+        except Exception as exc:
+            print(f"[warn] TWSE 權證到期日查詢失敗 ({url})：{exc}")
+
+    # 2) TPEx 權證 OpenAPI 嘗試
+    tpex_urls = [
+        "https://www.tpex.org.tw/openapi/v1/tpex_warrant_basic",
+    ]
+    for url in tpex_urls:
+        try:
+            data = http_get_json(url, timeout=15)
+            if isinstance(data, list):
+                for row in data:
+                    if not isinstance(row, dict):
+                        continue
+                    code = str(row.get("WarrantId") or row.get("權證代號") or row.get("Code") or "").strip()
+                    raw_exp = (
+                        row.get("LastTradingDate")
+                        or row.get("MaturityDate")
+                        or row.get("到期日")
+                        or row.get("最後交易日")
+                        or ""
+                    )
+                    norm = normalize_date_str(str(raw_exp))
+                    if code and norm:
+                        fetched[code] = norm
+        except Exception as exc:
+            print(f"[warn] TPEx 權證到期日查詢失敗 ({url})：{exc}")
+
+    if fetched:
+        save_expiry_cache(today_tpe, fetched)
+    return fetched
+
+
+def extract_manual_expiry_str(item: dict) -> str:
+    for k in EXPIRY_KEYS:
+        val = item.get(k)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def calc_remaining_days(expiry_str: str, today_tpe: datetime.date) -> tuple[int | None, str]:
+    """回傳 (剩餘天數, 顯示文字)。"""
+    if not expiry_str:
+        return None, "到期日未查到"
+
+    norm = normalize_date_str(expiry_str)
+    if not norm:
+        return None, f"到期日格式錯誤({expiry_str})"
+
+    expiry_date = datetime.date.fromisoformat(norm)
+    days = (expiry_date - today_tpe).days
+    if days > 0:
+        return days, f"剩{days}天({expiry_date.strftime('%m/%d')})"
+    if days == 0:
+        return 0, f"今日到期({expiry_date.strftime('%m/%d')})"
+    return days, f"已到期{abs(days)}天({expiry_date.strftime('%m/%d')})"
 
 
 def infer_type(code: str, raw_type: str | None) -> str:
@@ -91,6 +292,7 @@ def normalize_portfolio(raw_list: list) -> list[dict]:
         itype = infer_type(code, item.get("type"))
         item["type"] = itype
         item["name"] = str(item.get("name") or "").strip()
+        item["expiry_date"] = extract_manual_expiry_str(item)
         explicit_mkt = str(item.get("market") or "").strip().lower()
         item["_explicit_market"] = explicit_mkt in ("tse", "otc")
         item["market"] = explicit_mkt if item["_explicit_market"] else ("tse" if itype == "index" else "")
@@ -130,8 +332,6 @@ def fetch_prev_closes(
                 3,
             )
             rows = data.get("data") or []
-            if rows and not any("收盤" in str(f) or "指數" in str(f) for f in fields):
-                print(f"[debug] FMTQIK {y}{m:02d} fields={fields} sample={rows[-1]}")
             for row in rows:
                 if not isinstance(row, list) or close_idx >= len(row):
                     continue
@@ -270,6 +470,7 @@ def send_telegram(text: str, silent: bool = False) -> None:
 def main() -> int:
     tz_tpe = datetime.timezone(datetime.timedelta(hours=8))
     now = datetime.datetime.now(tz_tpe)
+    today_tpe = now.date()
     slot = detect_slot(now)
     is_manual = bool((os.environ.get("SLOT_OVERRIDE") or "").strip())
 
@@ -279,6 +480,9 @@ def main() -> int:
 
     portfolio = normalize_portfolio(load_portfolio())
     print(f"[info] Loaded {len(portfolio)} items from {PORTFOLIO_PATH.name}, slot={slot}, manual={is_manual}")
+
+    warrant_codes = {str(item["id"]).strip() for item in portfolio if item["type"] == "warrant"}
+    auto_expiry_map = fetch_warrant_expiry_map(today_tpe, warrant_codes)
 
     try:
         quotes, resolved_mkt = fetch_quotes_auto(portfolio)
@@ -300,7 +504,7 @@ def main() -> int:
             try:
                 if hist_cache:
                     time.sleep(0.4)
-                closes = fetch_prev_closes(eff_mkt, code, now.date(), count=19, itype=itype)
+                closes = fetch_prev_closes(eff_mkt, code, today_tpe, count=19, itype=itype)
                 hist_cache[cache_key] = (closes, None)
             except Exception as exc:
                 hist_cache[cache_key] = ([], f"歷史收盤抓取失敗：{exc}")
@@ -323,12 +527,16 @@ def main() -> int:
         mkt = item["market"] or resolved_mkt.get(code) or "tse"
         name = item["name"]
 
+        eff_expiry = auto_expiry_map.get(code) or item.get("expiry_date", "")
+        rem_days, rem_text = calc_remaining_days(eff_expiry, today_tpe) if itype == "warrant" else (None, "")
+        exp_suffix = f" | {rem_text}" if rem_text else ""
+
         q = quotes.get(code)
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
         if not q:
             missing_quotes.append(f"{name or code}({code})")
             if itype == "warrant":
-                quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價")
+                quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價{exp_suffix}")
             continue
 
         display_name = name or q.get("name") or code
@@ -336,7 +544,7 @@ def main() -> int:
 
         if price is None:
             if itype == "warrant":
-                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交")
+                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交{exp_suffix}")
             continue
 
         txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
@@ -364,7 +572,7 @@ def main() -> int:
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
             quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
         elif itype == "warrant":
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}")
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{exp_suffix}")
 
         tech_notes = []
         triggered = False
@@ -413,9 +621,13 @@ def main() -> int:
                         triggered = True
                         high_alert = True
 
-        if itype == "warrant" and pct_hit:
-            triggered = True
-            high_alert = True
+        if itype == "warrant":
+            if pct_hit:
+                triggered = True
+                high_alert = True
+            if rem_days is not None and rem_days <= 14:
+                tech_notes.append(f"⏳{rem_text}")
+                triggered = True
 
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
