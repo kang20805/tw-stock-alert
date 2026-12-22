@@ -1,4 +1,6 @@
 import datetime
+import gzip
+import html as html_lib
 import json
 import math
 import os
@@ -15,13 +17,15 @@ PORTFOLIO_PATH = BASE_DIR.parent / "portfolio.json"
 EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
 
 MIS_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
+    "Accept-Encoding": "gzip, deflate",
 }
 
 CAPITAL_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://iwarrant.capital.com.tw/",
+    "Accept-Encoding": "gzip, deflate",
 }
 
 EXPIRY_KEYS = ("expiry_date", "expire_date", "maturity_date", "due_date", "到期日")
@@ -51,7 +55,14 @@ def detect_slot(now_tpe: datetime.datetime) -> str:
 def http_get_bytes(url: str, headers: dict | None = None, timeout: int = 15) -> bytes:
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        return raw
 
 
 def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
@@ -98,7 +109,9 @@ def normalize_date_str(raw: str) -> str:
     return ""
 
 
-def load_expiry_cache(today_tpe: datetime.date, max_age_days: int = 1) -> dict[str, str]:
+def load_expiry_cache(today_tpe: datetime.date, max_age_days: int = 3) -> dict[str, str]:
+    if (os.environ.get("FORCE_REFRESH_EXPIRY") or "").strip() == "1":
+        return {}
     if not EXPIRY_CACHE_PATH.exists():
         return {}
     try:
@@ -107,83 +120,119 @@ def load_expiry_cache(today_tpe: datetime.date, max_age_days: int = 1) -> dict[s
         if (today_tpe - cached_date).days > max_age_days:
             return {}
         items = payload.get("items") or {}
-        return {str(k).strip(): str(v).strip() for k, v in items.items() if v}
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in items.items()
+            if k and normalize_date_str(str(v))
+        }
     except Exception:
         return {}
 
 
 def save_expiry_cache(today_tpe: datetime.date, mapping: dict[str, str]) -> None:
+    clean_map = {k: v for k, v in mapping.items() if k and normalize_date_str(v)}
+    if not clean_map:
+        return
     try:
         EXPIRY_CACHE_PATH.write_text(
-            json.dumps({"date": today_tpe.isoformat(), "items": mapping}, ensure_ascii=False, indent=2),
+            json.dumps({"date": today_tpe.isoformat(), "items": clean_map}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as exc:
         print(f"[warn] 寫入權證到期日快取失敗：{exc}")
 
 
-def fetch_capital_warrant_expiry(code: str, zone: int = 3) -> str:
-    """從群益權證分析頁查詢單檔到期日。"""
+def fetch_capital_warrant_detail(code: str, zone: int = 3) -> dict:
+    """從群益權證分析頁解析到期日與參考/理論價格。"""
     url = f"https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone={zone}&wcode={urllib.parse.quote(code)}"
     raw = http_get_bytes(url, headers=CAPITAL_HEADERS, timeout=15)
-    html = None
+    html_text = None
     for enc in ("utf-8", "big5", "cp950"):
         try:
-            html = raw.decode(enc)
+            html_text = raw.decode(enc)
             break
         except UnicodeDecodeError:
             continue
-    if not html:
-        return ""
+    if not html_text:
+        return {}
 
-    # 移除 HTML tag 後比對「到期日」附近日期
-    plain = re.sub(r"<[^>]+>", " ", html)
-    plain = re.sub(r"&nbsp;|&#160;", " ", plain)
+    plain = re.sub(r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>", " ", html_text, flags=re.S | re.I)
+    plain = re.sub(r"<[^>]+>", " ", plain)
+    plain = html_lib.unescape(plain)
     plain = re.sub(r"\s+", " ", plain)
 
-    patterns = [
-        r"到期日[^0-9]{0,20}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-        r"到期日[^0-9]{0,20}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-        r"最後交易日[^0-9]{0,20}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-    ]
-    for pat in patterns:
+    expiry = ""
+    for pat in (
+        r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,30}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+        r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,30}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+    ):
         m = re.search(pat, plain)
         if m:
             norm = normalize_date_str(m.group(1))
             if norm:
-                return norm
-    return ""
+                expiry = norm
+                break
+
+    fair_price = None
+    for pat in (
+        r"(?:理論價|合理價|委買委賣均價|參考價)[^0-9.]{0,25}(\d+(?:\.\d+)?)",
+    ):
+        m = re.search(pat, plain)
+        if m:
+            val = parse_float(m.group(1))
+            if val is not None and 0 < val < 500:
+                fair_price = val
+                break
+
+    ref_price = None
+    for pat in (
+        r"(?:成交價|最新價|收盤價)[^0-9.]{0,25}(\d+(?:\.\d+)?)",
+    ):
+        m = re.search(pat, plain)
+        if m:
+            val = parse_float(m.group(1))
+            if val is not None and 0 < val < 500:
+                ref_price = val
+                break
+
+    return {
+        "expiry_date": expiry,
+        "fair_price": fair_price,
+        "ref_price": ref_price,
+    }
 
 
-def fetch_warrant_expiry_map(today_tpe: datetime.date, needed_codes: set[str]) -> dict[str, str]:
-    """自動查詢權證到期日（先讀快取，缺漏時抓群益 wAnalysis.aspx，再以 TWSE/TPEx 備援）。"""
+def fetch_warrant_info_map(today_tpe: datetime.date, needed_codes: set[str]) -> tuple[dict[str, str], dict[str, dict]]:
+    """自動查詢權證到期日與群益參考/合理價。"""
     if not needed_codes:
-        return {}
+        return {}, {}
 
-    expiry_map = load_expiry_cache(today_tpe, max_age_days=1)
+    expiry_map = load_expiry_cache(today_tpe, max_age_days=3)
+    detail_map: dict[str, dict] = {}
     missing = [c for c in sorted(needed_codes) if c not in expiry_map]
-    if not missing:
-        return expiry_map
 
-    fetched: dict[str, str] = dict(expiry_map)
-
-    for idx, code in enumerate(missing):
+    fetched_expiry: dict[str, str] = dict(expiry_map)
+    for idx, code in enumerate(sorted(needed_codes)):
+        if code not in missing and code in detail_map:
+            continue
         if idx > 0:
-            time.sleep(0.35)
-        exp = ""
+            time.sleep(0.3)
+        best_detail: dict = {}
         for zone in (3, 1, 2):
             try:
-                exp = fetch_capital_warrant_expiry(code, zone=zone)
-                if exp:
+                d = fetch_capital_warrant_detail(code, zone=zone)
+                if d.get("expiry_date") or d.get("fair_price") or d.get("ref_price"):
+                    best_detail = d
                     break
             except Exception as exc:
-                print(f"[warn] 群益查到期日失敗 ({code}, zone={zone})：{exc}")
-        if exp:
-            fetched[code] = exp
+                print(f"[warn] 群益查詢失敗 ({code}, zone={zone})：{exc}")
+        if best_detail:
+            detail_map[code] = best_detail
+            if best_detail.get("expiry_date"):
+                fetched_expiry[code] = best_detail["expiry_date"]
 
-    still_missing = [c for c in missing if c not in fetched]
+    still_missing = [c for c in sorted(needed_codes) if c not in fetched_expiry]
     if still_missing:
-        # 備援：TWSE / TPEx OpenAPI
         backup_urls = [
             "https://openapi.twse.com.tw/v1/opendata/t187ap37_L",
             "https://www.tpex.org.tw/openapi/v1/tpex_warrant_basic",
@@ -195,12 +244,7 @@ def fetch_warrant_expiry_map(today_tpe: datetime.date, needed_codes: set[str]) -
                     for row in data:
                         if not isinstance(row, dict):
                             continue
-                        code = str(
-                            row.get("權證代號")
-                            or row.get("WarrantId")
-                            or row.get("Code")
-                            or ""
-                        ).strip()
+                        code = str(row.get("權證代號") or row.get("WarrantId") or row.get("Code") or "").strip()
                         if code not in still_missing:
                             continue
                         raw_exp = (
@@ -212,13 +256,12 @@ def fetch_warrant_expiry_map(today_tpe: datetime.date, needed_codes: set[str]) -
                         )
                         norm = normalize_date_str(str(raw_exp))
                         if norm:
-                            fetched[code] = norm
+                            fetched_expiry[code] = norm
             except Exception as exc:
-                print(f"[warn] 備援權證到期日查詢失敗 ({url})：{exc}")
+                print(f"[warn] 備援到期日查詢失敗 ({url})：{exc}")
 
-    if fetched:
-        save_expiry_cache(today_tpe, fetched)
-    return fetched
+    save_expiry_cache(today_tpe, fetched_expiry)
+    return fetched_expiry, detail_map
 
 
 def extract_manual_expiry_str(item: dict) -> str:
@@ -230,14 +273,11 @@ def extract_manual_expiry_str(item: dict) -> str:
 
 
 def calc_remaining_days(expiry_str: str, today_tpe: datetime.date) -> tuple[int | None, str]:
-    """回傳 (剩餘天數, 顯示文字)。"""
     if not expiry_str:
         return None, "到期日未查到"
-
     norm = normalize_date_str(expiry_str)
     if not norm:
         return None, f"到期日格式錯誤({expiry_str})"
-
     expiry_date = datetime.date.fromisoformat(norm)
     days = (expiry_date - today_tpe).days
     if days > 0:
@@ -293,7 +333,6 @@ def normalize_portfolio(raw_list: list) -> list[dict]:
 def fetch_prev_closes(
     market: str, code: str, today_tpe: datetime.date, count: int = 19, itype: str = "stock"
 ) -> list[float]:
-    """取得不含今日的最近 count 個交易日收盤價（由舊到新）。"""
     closes: list[float] = []
     months_to_check = []
     y, m = today_tpe.year, today_tpe.month
@@ -313,12 +352,8 @@ def fetch_prev_closes(
             if not isinstance(data, dict):
                 continue
             fields = data.get("fields") or []
-            close_idx = next(
-                (i for i, f in enumerate(fields) if "收盤" in str(f) or "指數" in str(f)),
-                3,
-            )
-            rows = data.get("data") or []
-            for row in rows:
+            close_idx = next((i for i, f in enumerate(fields) if "收盤" in str(f) or "指數" in str(f)), 3)
+            for row in data.get("data") or []:
                 if not isinstance(row, list) or close_idx >= len(row):
                     continue
                 if str(row[0]).strip() >= today_tw_str:
@@ -327,8 +362,7 @@ def fetch_prev_closes(
                 if val is not None and 5000 <= val <= 150000:
                     closes.append(val)
         elif market == "tse":
-            date_param = f"{y}{m:02d}01"
-            url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={date_param}&stockNo={code}"
+            url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={y}{m:02d}01&stockNo={code}"
             data = http_get_json(url, timeout=15)
             for row in data.get("data", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
@@ -355,7 +389,6 @@ def fetch_prev_closes(
 
 
 def calc_upper_boll(prev19: list[float], price: float, k: float = 2.0) -> tuple[float, float] | None:
-    """回傳 (20MA中軌, 上布林通道)。"""
     if len(prev19) < 19:
         return None
     series = prev19[-19:] + [price]
@@ -366,7 +399,6 @@ def calc_upper_boll(prev19: list[float], price: float, k: float = 2.0) -> tuple[
 
 
 def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
-    """回傳 (quotes_by_code, resolved_market_by_code)。未指定 market 時自動嘗試 tse 與 otc。"""
     channels: list[tuple[str, str, str]] = []
     for item in portfolio:
         code = str(item["id"]).strip()
@@ -406,11 +438,12 @@ def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
         ex = str(row.get("ex") or "").strip().lower()
         if not code:
             continue
-        price = parse_float(row.get("z"))
-        if price is None:
-            b = parse_float(str(row.get("b") or "").split("_")[0])
-            a = parse_float(str(row.get("a") or "").split("_")[0])
-            price = (b + a) / 2 if (b is not None and a is not None) else (b if b is not None else a)
+        last_trade = parse_float(row.get("z"))
+        bid1 = parse_float(str(row.get("b") or "").split("_")[0])
+        ask1 = parse_float(str(row.get("a") or "").split("_")[0])
+        mid_price = (bid1 + ask1) / 2 if (bid1 is not None and ask1 is not None) else None
+        price = last_trade if last_trade is not None else (mid_price if mid_price is not None else (bid1 or ask1))
+
         prev = parse_float(row.get("y"))
         pct = ((price - prev) / prev * 100.0) if (price is not None and prev) else None
         t_str = str(row.get("t") or "").strip()
@@ -424,7 +457,13 @@ def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
             else (-1, -1)
         )
         if score_new >= score_old:
-            quotes[code] = {"name": name, "price": price, "pct": pct, "time": t_str}
+            quotes[code] = {
+                "name": name,
+                "price": price,
+                "mid_price": mid_price,
+                "pct": pct,
+                "time": t_str,
+            }
             if ex in ("tse", "otc"):
                 resolved_mkt[code] = ex
 
@@ -468,7 +507,7 @@ def main() -> int:
     print(f"[info] Loaded {len(portfolio)} items from {PORTFOLIO_PATH.name}, slot={slot}, manual={is_manual}")
 
     warrant_codes = {str(item["id"]).strip() for item in portfolio if item["type"] == "warrant"}
-    auto_expiry_map = fetch_warrant_expiry_map(today_tpe, warrant_codes)
+    auto_expiry_map, capital_detail_map = fetch_warrant_info_map(today_tpe, warrant_codes)
 
     try:
         quotes, resolved_mkt = fetch_quotes_auto(portfolio)
@@ -518,16 +557,26 @@ def main() -> int:
         exp_suffix = f" | {rem_text}" if rem_text else ""
 
         q = quotes.get(code)
+        cap_detail = capital_detail_map.get(code) or {}
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
+
         if not q:
-            missing_quotes.append(f"{name or code}({code})")
-            if itype == "warrant":
-                quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價{exp_suffix}")
-            continue
+            if itype == "warrant" and cap_detail.get("ref_price") is not None:
+                price = cap_detail["ref_price"]
+                pct = None
+                mid_price = cap_detail.get("fair_price")
+            else:
+                missing_quotes.append(f"{name or code}({code})")
+                if itype == "warrant":
+                    quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價{exp_suffix}")
+                continue
+        else:
+            price, pct = q.get("price"), q.get("pct")
+            mid_price = q.get("mid_price") or cap_detail.get("fair_price")
+            if price is None and itype == "warrant" and cap_detail.get("ref_price") is not None:
+                price = cap_detail["ref_price"]
 
-        display_name = name or q.get("name") or code
-        price, pct = q.get("price"), q.get("pct")
-
+        display_name = name or (q.get("name") if q else "") or code
         if price is None:
             if itype == "warrant":
                 quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交{exp_suffix}")
@@ -558,7 +607,11 @@ def main() -> int:
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
             quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
         elif itype == "warrant":
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{exp_suffix}")
+            fair_str = ""
+            if mid_price is not None and mid_price > 0:
+                diff_fair = (price - mid_price) / mid_price * 100.0
+                fair_str = f" | 合理:{mid_price:.2f}({diff_fair:+.1f}%)"
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{fair_str}{exp_suffix}")
 
         tech_notes = []
         triggered = False
