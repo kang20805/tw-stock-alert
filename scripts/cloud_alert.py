@@ -231,7 +231,6 @@ def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
         name = str(row.get("n") or "").strip()
 
         existing = quotes.get(code)
-        # 優先保留有成交價或有時間戳記的市場結果
         score_new = (1 if price is not None else 0, 1 if t_str else 0)
         score_old = (
             (1 if existing.get("price") is not None else 0, 1 if existing.get("time") else 0)
@@ -328,16 +327,22 @@ def main() -> int:
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
         if not q:
             missing_quotes.append(f"{name or code}({code})")
+            if itype == "warrant":
+                quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價")
             continue
 
         display_name = name or q.get("name") or code
         price, pct = q.get("price"), q.get("pct")
+
         if price is None:
+            if itype == "warrant":
+                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交")
             continue
 
         txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
         alert_pct = item.get("alert_pct")
-        if pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct):
+        pct_hit = pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct)
+        if pct_hit:
             txt += " ⚡"
 
         want_5ma = bool(item.get("alert_below_5ma", itype in ("stock", "index")))
@@ -358,6 +363,8 @@ def main() -> int:
 
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
             quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
+        elif itype == "warrant":
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}")
 
         tech_notes = []
         triggered = False
@@ -406,6 +413,10 @@ def main() -> int:
                         triggered = True
                         high_alert = True
 
+        if itype == "warrant" and pct_hit:
+            triggered = True
+            high_alert = True
+
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
             alert_lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
@@ -421,7 +432,7 @@ def main() -> int:
     parts = [header]
 
     if quote_lines:
-        parts.append("📊 即時報價（大盤／個股）：\n" + "\n".join(quote_lines))
+        parts.append("📊 即時報價：\n" + "\n".join(quote_lines))
 
     if alert_lines:
         parts.append("🔔 觸發訊號：\n" + "\n".join(alert_lines))
