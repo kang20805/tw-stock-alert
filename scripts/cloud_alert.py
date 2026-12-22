@@ -1,6 +1,4 @@
-import csv
 import datetime
-import io
 import json
 import math
 import os
@@ -19,6 +17,11 @@ EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
 MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
+}
+
+CAPITAL_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://iwarrant.capital.com.tw/",
 }
 
 EXPIRY_KEYS = ("expiry_date", "expire_date", "maturity_date", "due_date", "到期日")
@@ -119,116 +122,99 @@ def save_expiry_cache(today_tpe: datetime.date, mapping: dict[str, str]) -> None
         print(f"[warn] 寫入權證到期日快取失敗：{exc}")
 
 
-def _parse_csv_warrant_expiry(raw_bytes: bytes, out_map: dict[str, str]) -> None:
-    text = None
-    for enc in ("big5", "cp950", "utf-8-sig", "utf-8"):
+def fetch_capital_warrant_expiry(code: str, zone: int = 3) -> str:
+    """從群益權證分析頁查詢單檔到期日。"""
+    url = f"https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone={zone}&wcode={urllib.parse.quote(code)}"
+    raw = http_get_bytes(url, headers=CAPITAL_HEADERS, timeout=15)
+    html = None
+    for enc in ("utf-8", "big5", "cp950"):
         try:
-            text = raw_bytes.decode(enc)
+            html = raw.decode(enc)
             break
         except UnicodeDecodeError:
             continue
-    if not text:
-        return
+    if not html:
+        return ""
 
-    reader = csv.reader(io.StringIO(text))
-    rows = list(reader)
-    if not rows:
-        return
+    # 移除 HTML tag 後比對「到期日」附近日期
+    plain = re.sub(r"<[^>]+>", " ", html)
+    plain = re.sub(r"&nbsp;|&#160;", " ", plain)
+    plain = re.sub(r"\s+", " ", plain)
 
-    header_idx = -1
-    code_col = -1
-    exp_col = -1
-    for i, row in enumerate(rows[:25]):
-        joined = [c.strip() for c in row]
-        for j, col in enumerate(joined):
-            if code_col == -1 and any(k in col for k in ("權證代號", "代號", "證券代號")):
-                code_col = j
-            if exp_col == -1 and any(k in col for k in ("到期日", "最後交易日", "存續期間迄")):
-                exp_col = j
-        if code_col != -1 and exp_col != -1:
-            header_idx = i
-            break
-
-    if header_idx == -1:
-        return
-
-    for row in rows[header_idx + 1 :]:
-        if max(code_col, exp_col) >= len(row):
-            continue
-        code = re.sub(r"[^0-9A-Za-z]", "", row[code_col]).strip()
-        if not re.fullmatch(r"0[3-8]\d{4}", code):
-            continue
-        norm_date = normalize_date_str(row[exp_col])
-        if norm_date:
-            out_map[code] = norm_date
+    patterns = [
+        r"到期日[^0-9]{0,20}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+        r"到期日[^0-9]{0,20}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+        r"最後交易日[^0-9]{0,20}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, plain)
+        if m:
+            norm = normalize_date_str(m.group(1))
+            if norm:
+                return norm
+    return ""
 
 
 def fetch_warrant_expiry_map(today_tpe: datetime.date, needed_codes: set[str]) -> dict[str, str]:
-    """自動查詢上市/上櫃權證到期日（先讀快取，缺漏時再抓公開資料）。"""
+    """自動查詢權證到期日（先讀快取，缺漏時抓群益 wAnalysis.aspx，再以 TWSE/TPEx 備援）。"""
     if not needed_codes:
         return {}
 
     expiry_map = load_expiry_cache(today_tpe, max_age_days=1)
-    if needed_codes.issubset(expiry_map.keys()):
+    missing = [c for c in sorted(needed_codes) if c not in expiry_map]
+    if not missing:
         return expiry_map
 
     fetched: dict[str, str] = dict(expiry_map)
 
-    # 1) TWSE 權證基本資料來源嘗試（CSV / OpenAPI）
-    twse_urls = [
-        "https://www.twse.com.tw/ch/trading/exchange/warrant/warrant_csv.php",
-        "https://openapi.twse.com.tw/v1/opendata/t187ap37_L",
-    ]
-    for url in twse_urls:
-        try:
-            raw = http_get_bytes(url, timeout=15)
-            stripped = raw.lstrip()
-            if stripped.startswith(b"[") or stripped.startswith(b"{"):
-                data = json.loads(raw.decode("utf-8", errors="replace"))
+    for idx, code in enumerate(missing):
+        if idx > 0:
+            time.sleep(0.35)
+        exp = ""
+        for zone in (3, 1, 2):
+            try:
+                exp = fetch_capital_warrant_expiry(code, zone=zone)
+                if exp:
+                    break
+            except Exception as exc:
+                print(f"[warn] 群益查到期日失敗 ({code}, zone={zone})：{exc}")
+        if exp:
+            fetched[code] = exp
+
+    still_missing = [c for c in missing if c not in fetched]
+    if still_missing:
+        # 備援：TWSE / TPEx OpenAPI
+        backup_urls = [
+            "https://openapi.twse.com.tw/v1/opendata/t187ap37_L",
+            "https://www.tpex.org.tw/openapi/v1/tpex_warrant_basic",
+        ]
+        for url in backup_urls:
+            try:
+                data = http_get_json(url, timeout=15)
                 if isinstance(data, list):
                     for row in data:
                         if not isinstance(row, dict):
                             continue
-                        code = str(row.get("權證代號") or row.get("Code") or "").strip()
+                        code = str(
+                            row.get("權證代號")
+                            or row.get("WarrantId")
+                            or row.get("Code")
+                            or ""
+                        ).strip()
+                        if code not in still_missing:
+                            continue
                         raw_exp = (
                             row.get("最後交易日")
                             or row.get("到期日")
-                            or row.get("存續期間迄日")
+                            or row.get("LastTradingDate")
                             or row.get("MaturityDate")
                             or ""
                         )
                         norm = normalize_date_str(str(raw_exp))
-                        if code and norm:
+                        if norm:
                             fetched[code] = norm
-            else:
-                _parse_csv_warrant_expiry(raw, fetched)
-        except Exception as exc:
-            print(f"[warn] TWSE 權證到期日查詢失敗 ({url})：{exc}")
-
-    # 2) TPEx 權證 OpenAPI 嘗試
-    tpex_urls = [
-        "https://www.tpex.org.tw/openapi/v1/tpex_warrant_basic",
-    ]
-    for url in tpex_urls:
-        try:
-            data = http_get_json(url, timeout=15)
-            if isinstance(data, list):
-                for row in data:
-                    if not isinstance(row, dict):
-                        continue
-                    code = str(row.get("WarrantId") or row.get("權證代號") or row.get("Code") or "").strip()
-                    raw_exp = (
-                        row.get("LastTradingDate")
-                        or row.get("MaturityDate")
-                        or row.get("到期日")
-                        or row.get("最後交易日")
-                        or ""
-                    )
-                    norm = normalize_date_str(str(raw_exp))
-                    if code and norm:
-                        fetched[code] = norm
-        except Exception as exc:
-            print(f"[warn] TPEx 權證到期日查詢失敗 ({url})：{exc}")
+            except Exception as exc:
+                print(f"[warn] 備援權證到期日查詢失敗 ({url})：{exc}")
 
     if fetched:
         save_expiry_cache(today_tpe, fetched)
