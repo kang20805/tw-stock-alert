@@ -72,15 +72,26 @@ def fetch_t00_prev4_closes(today_tpe: datetime.date) -> list[float]:
     for y, m in reversed(months_to_check):
         url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={y}{m:02d}01&response=json"
         data = http_get_json(url, timeout=15)
-        rows = data.get("data", []) if isinstance(data, dict) else []
+        if not isinstance(data, dict):
+            continue
+
+        fields = data.get("fields") or []
+        close_idx = next(
+            (i for i, f in enumerate(fields) if "收盤" in str(f) or "指數" in str(f)),
+            3,
+        )
+        rows = data.get("data") or []
+        if rows and not any("收盤" in str(f) or "指數" in str(f) for f in fields):
+            print(f"[debug] FMTQIK {y}{m:02d} fields={fields} sample={rows[-1]}")
+
         for row in rows:
-            if not isinstance(row, list) or len(row) < 4:
+            if not isinstance(row, list) or close_idx >= len(row):
                 continue
             d_str = str(row[0]).strip()
             if d_str >= today_tw_str:
                 continue
-            val = parse_float(row[3])
-            if val is not None:
+            val = parse_float(row[close_idx])
+            if val is not None and 5000 <= val <= 150000:
                 closes.append(val)
 
     return closes[-4:]
