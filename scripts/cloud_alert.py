@@ -108,4 +108,4 @@ def fetch_prev4_closes(market: str, code: str, today_tpe: datetime.date, itype: 
             for row in data.get("data", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
                     continue
-                d_str = str(
+                d_str = str(row[0]).strip()
