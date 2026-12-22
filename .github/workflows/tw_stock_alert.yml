@@ -3,7 +3,7 @@ name: TW Stock Warrant Alert
 on:
   schedule:
     - cron: "15 1 * * 1-5"   # 台灣時間 09:15
-    - cron: "30 3 * * 1-5"    # 台灣時間 11:30
+    - cron: "30 3 * * 1-5"   # 台灣時間 11:30
     - cron: "05 5 * * 1-5"   # 台灣時間 13:05
     - cron: "0 6 * * 1-5"    # 台灣時間 14:00
   workflow_dispatch:
