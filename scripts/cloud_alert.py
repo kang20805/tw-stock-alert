@@ -259,19 +259,20 @@ def main() -> int:
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
         if not q:
             missing_quotes.append(f"{name or code}({code})")
-            lines.append(f"• [{tag}] {name or code}({code})：查無報價")
             continue
 
         display_name = name or q.get("name") or code
         price, pct = q.get("price"), q.get("pct")
-        txt = f"{price:.2f} ({pct:+.2f}%)" if price is not None and pct is not None else "無成交"
+        if price is None:
+            continue
 
+        txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
         alert_pct = item.get("alert_pct")
         if pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct):
             txt += " ⚡"
-            high_alert = True
 
         tech_notes = []
+        triggered = False
         want_5ma = bool(item.get("alert_below_5ma", itype in ("stock", "index")))
         want_boll = bool(item.get("alert_above_boll", itype in ("stock", "index")))
         boll_k = float(item.get("boll_k", 2.0))
@@ -292,9 +293,8 @@ def main() -> int:
                         diff5 = (up - ma5) / ma5 * 100.0
                         if up < ma5:
                             tech_notes.append(f"現股5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
+                            triggered = True
                             high_alert = True
-                        else:
-                            tech_notes.append(f"現股5MA:{ma5:.2f} ({diff5:+.2f}%)")
                     if want_boll and len(hist) >= 19:
                         boll = calc_upper_boll(hist, up, k=boll_k)
                         if boll:
@@ -302,10 +302,9 @@ def main() -> int:
                             diff_b = (up - upper) / upper * 100.0
                             if up > upper:
                                 tech_notes.append(f"現股上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
+                                triggered = True
                                 high_alert = True
-                            else:
-                                tech_notes.append(f"現股上Boll:{upper:.2f} ({diff_b:+.2f}%)")
-        elif (want_5ma or want_boll) and price is not None:
+        elif (want_5ma or want_boll):
             need = 19 if want_boll else 4
             hist, err = get_history(mkt, code, need, itype=itype)
             if err:
@@ -316,9 +315,8 @@ def main() -> int:
                     diff5 = (price - ma5) / ma5 * 100.0
                     if price < ma5:
                         tech_notes.append(f"5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
+                        triggered = True
                         high_alert = True
-                    else:
-                        tech_notes.append(f"5MA:{ma5:.2f} ({diff5:+.2f}%)")
                 if want_boll and len(hist) >= 19:
                     boll = calc_upper_boll(hist, price, k=boll_k)
                     if boll:
@@ -326,9 +324,11 @@ def main() -> int:
                         diff_b = (price - upper) / upper * 100.0
                         if price > upper:
                             tech_notes.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
+                            triggered = True
                             high_alert = True
-                        else:
-                            tech_notes.append(f"上Boll:{upper:.2f} ({diff_b:+.2f}%)")
+
+        if not triggered:
+            continue
 
         suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
         lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
@@ -336,8 +336,13 @@ def main() -> int:
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
 
+    if not lines and not warnings and not is_manual:
+        print("[info] No targets below 5MA or above upper Bollinger band, skip Telegram.")
+        return 0
+
     header = ("🔻⚡ " if high_alert else "📈 ") + f"台股提醒・{slot}（{now.strftime('%H:%M')}）"
-    parts = [header, "\n".join(lines)]
+    body = "\n".join(lines) if lines else "目前無標的低於 5MA 或高於上布林通道。"
+    parts = [header, body]
     if warnings:
         parts.append("⚠️ 告警：\n- " + "\n- ".join(warnings))
 
