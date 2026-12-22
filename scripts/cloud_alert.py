@@ -1,5 +1,6 @@
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -58,69 +59,52 @@ def parse_float(v):
         return None
 
 
-def fetch_t00_prev4_closes(today_tpe: datetime.date) -> list[float]:
-    """抓加權指數 (t00) 不含今日的最近 4 個交易日收盤（由舊到新）。"""
+def fetch_prev_closes(
+    market: str, code: str, today_tpe: datetime.date, count: int = 19, itype: str = "stock"
+) -> list[float]:
+    """取得不含今日的最近 count 個交易日收盤價（由舊到新）。"""
     closes: list[float] = []
-    year, month = today_tpe.year, today_tpe.month
-    months_to_check = [(year, month)]
-    prev_m = month - 1 if month > 1 else 12
-    prev_y = year if month > 1 else year - 1
-    months_to_check.append((prev_y, prev_m))
+    months_to_check = []
+    y, m = today_tpe.year, today_tpe.month
+    for _ in range(3):
+        months_to_check.append((y, m))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
 
     today_tw_str = f"{today_tpe.year - 1911}/{today_tpe.month:02d}/{today_tpe.day:02d}"
 
     for y, m in reversed(months_to_check):
-        url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={y}{m:02d}01&response=json"
-        data = http_get_json(url, timeout=15)
-        if not isinstance(data, dict):
-            continue
-
-        fields = data.get("fields") or []
-        close_idx = next(
-            (i for i, f in enumerate(fields) if "收盤" in str(f) or "指數" in str(f)),
-            3,
-        )
-        rows = data.get("data") or []
-        if rows and not any("收盤" in str(f) or "指數" in str(f) for f in fields):
-            print(f"[debug] FMTQIK {y}{m:02d} fields={fields} sample={rows[-1]}")
-
-        for row in rows:
-            if not isinstance(row, list) or close_idx >= len(row):
+        if itype == "index" and code.lower() == "t00":
+            url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={y}{m:02d}01&response=json"
+            data = http_get_json(url, timeout=15)
+            if not isinstance(data, dict):
                 continue
-            d_str = str(row[0]).strip()
-            if d_str >= today_tw_str:
-                continue
-            val = parse_float(row[close_idx])
-            if val is not None and 5000 <= val <= 150000:
-                closes.append(val)
-
-    return closes[-4:]
-
-
-def fetch_prev4_closes(market: str, code: str, today_tpe: datetime.date, itype: str = "stock") -> list[float]:
-    """取得不含今日的最近 4 個交易日收盤價（由舊到新）。"""
-    if itype == "index" and code.lower() == "t00":
-        return fetch_t00_prev4_closes(today_tpe)
-
-    closes: list[float] = []
-    year, month = today_tpe.year, today_tpe.month
-    months_to_check = [(year, month)]
-    prev_m = month - 1 if month > 1 else 12
-    prev_y = year if month > 1 else year - 1
-    months_to_check.append((prev_y, prev_m))
-
-    today_tw_str = f"{today_tpe.year - 1911}/{today_tpe.month:02d}/{today_tpe.day:02d}"
-
-    for y, m in reversed(months_to_check):
-        if market == "tse":
+            fields = data.get("fields") or []
+            close_idx = next(
+                (i for i, f in enumerate(fields) if "收盤" in str(f) or "指數" in str(f)),
+                3,
+            )
+            rows = data.get("data") or []
+            if rows and not any("收盤" in str(f) or "指數" in str(f) for f in fields):
+                print(f"[debug] FMTQIK {y}{m:02d} fields={fields} sample={rows[-1]}")
+            for row in rows:
+                if not isinstance(row, list) or close_idx >= len(row):
+                    continue
+                if str(row[0]).strip() >= today_tw_str:
+                    continue
+                val = parse_float(row[close_idx])
+                if val is not None and 5000 <= val <= 150000:
+                    closes.append(val)
+        elif market == "tse":
             date_param = f"{y}{m:02d}01"
             url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={date_param}&stockNo={code}"
             data = http_get_json(url, timeout=15)
             for row in data.get("data", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
                     continue
-                d_str = str(row[0]).strip()
-                if d_str >= today_tw_str:
+                if str(row[0]).strip() >= today_tw_str:
                     continue
                 c = parse_float(row[6])
                 if c is not None:
@@ -129,18 +113,27 @@ def fetch_prev4_closes(market: str, code: str, today_tpe: datetime.date, itype: 
             tw_y = y - 1911
             url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={tw_y}/{m:02d}&stkno={code}"
             data = http_get_json(url, timeout=15)
-            rows = data.get("aaData", []) if isinstance(data, dict) else []
-            for row in rows:
+            for row in data.get("aaData", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
                     continue
-                d_str = str(row[0]).strip().replace("＊", "")
-                if d_str >= today_tw_str:
+                if str(row[0]).strip().replace("＊", "") >= today_tw_str:
                     continue
                 c = parse_float(row[6])
                 if c is not None:
                     closes.append(c)
 
-    return closes[-4:]
+    return closes[-count:]
+
+
+def calc_upper_boll(prev19: list[float], price: float, k: float = 2.0) -> tuple[float, float] | None:
+    """回傳 (20MA中軌, 上布林通道)。"""
+    if len(prev19) < 19:
+        return None
+    series = prev19[-19:] + [price]
+    mid = sum(series) / 20.0
+    variance = sum((x - mid) ** 2 for x in series) / 20.0
+    upper = mid + k * math.sqrt(variance)
+    return mid, upper
 
 
 def fetch_quotes(targets: list[tuple[str, str]]) -> dict:
@@ -230,29 +223,24 @@ def main() -> int:
         print("No intraday timestamp (likely holiday), skip.")
         return 0
 
-    ma5_cache: dict[tuple[str, str, str], tuple[float | None, str | None]] = {}
+    hist_cache: dict[tuple[str, str, str], tuple[list[float], str | None]] = {}
 
-    def get_ma5(mkt: str, code: str, price: float | None, itype: str = "stock"):
-        if price is None:
-            return None, "無成交價"
+    def get_history(mkt: str, code: str, need_count: int, itype: str = "stock") -> tuple[list[float], str | None]:
         cache_key = (itype, mkt, code)
-        if cache_key in ma5_cache:
-            return ma5_cache[cache_key]
-        try:
-            if ma5_cache:
-                time.sleep(0.35)
-            prev4 = fetch_prev4_closes(mkt, code, now.date(), itype=itype)
-            if len(prev4) == 4:
-                ma5 = (sum(prev4) + price) / 5.0
-                ma5_cache[cache_key] = (ma5, None)
-                return ma5, None
-            err = f"歷史收盤不足 4 日（取得 {len(prev4)} 筆）"
-            ma5_cache[cache_key] = (None, err)
-            return None, err
-        except Exception as exc:
-            err = f"5MA 計算失敗：{exc}"
-            ma5_cache[cache_key] = (None, err)
-            return None, err
+        if cache_key not in hist_cache:
+            try:
+                if hist_cache:
+                    time.sleep(0.4)
+                closes = fetch_prev_closes(mkt, code, now.date(), count=19, itype=itype)
+                hist_cache[cache_key] = (closes, None)
+            except Exception as exc:
+                hist_cache[cache_key] = ([], f"歷史收盤抓取失敗：{exc}")
+        closes, err = hist_cache[cache_key]
+        if err:
+            return [], err
+        if len(closes) < need_count:
+            return closes, f"歷史收盤不足 {need_count} 日（取得 {len(closes)} 筆）"
+        return closes[-need_count:], None
 
     lines = []
     warnings = []
@@ -283,37 +271,67 @@ def main() -> int:
             txt += " ⚡"
             high_alert = True
 
-        ma5_note = ""
+        tech_notes = []
         want_5ma = bool(item.get("alert_below_5ma", itype in ("stock", "index")))
-        if want_5ma:
-            if itype == "warrant" and str(item.get("underlying_id") or "").strip():
-                uid = str(item["underlying_id"]).strip()
-                umkt = str(item.get("underlying_market") or mkt).strip()
-                uq = quotes.get(uid)
-                up = uq.get("price") if uq else None
-                ma5, err = get_ma5(umkt, uid, up, itype="stock")
-                if ma5 is not None and up is not None:
-                    diff_pct = (up - ma5) / ma5 * 100.0
-                    if up < ma5:
-                        ma5_note = f" | 現股5MA:{ma5:.2f} 🔻破線({diff_pct:+.2f}%)"
-                        high_alert = True
-                    else:
-                        ma5_note = f" | 現股5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
-                elif err:
-                    warnings.append(f"{display_name}(標的 {uid}) {err}")
-            else:
-                ma5, err = get_ma5(mkt, code, price, itype=itype)
-                if ma5 is not None and price is not None:
-                    diff_pct = (price - ma5) / ma5 * 100.0
-                    if price < ma5:
-                        ma5_note = f" | 5MA:{ma5:.2f} 🔻破線({diff_pct:+.2f}%)"
-                        high_alert = True
-                    else:
-                        ma5_note = f" | 5MA:{ma5:.2f} ({diff_pct:+.2f}%)"
-                elif err:
-                    warnings.append(f"{display_name} {err}")
+        want_boll = bool(item.get("alert_above_boll", itype in ("stock", "index")))
+        boll_k = float(item.get("boll_k", 2.0))
 
-        lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_note}")
+        if (want_5ma or want_boll) and itype == "warrant" and str(item.get("underlying_id") or "").strip():
+            uid = str(item["underlying_id"]).strip()
+            umkt = str(item.get("underlying_market") or mkt).strip()
+            uq = quotes.get(uid)
+            up = uq.get("price") if uq else None
+            if up is not None:
+                need = 19 if want_boll else 4
+                hist, err = get_history(umkt, uid, need, itype="stock")
+                if err:
+                    warnings.append(f"{display_name}(標的 {uid}) {err}")
+                else:
+                    if want_5ma and len(hist) >= 4:
+                        ma5 = (sum(hist[-4:]) + up) / 5.0
+                        diff5 = (up - ma5) / ma5 * 100.0
+                        if up < ma5:
+                            tech_notes.append(f"現股5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
+                            high_alert = True
+                        else:
+                            tech_notes.append(f"現股5MA:{ma5:.2f} ({diff5:+.2f}%)")
+                    if want_boll and len(hist) >= 19:
+                        boll = calc_upper_boll(hist, up, k=boll_k)
+                        if boll:
+                            _, upper = boll
+                            diff_b = (up - upper) / upper * 100.0
+                            if up > upper:
+                                tech_notes.append(f"現股上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
+                                high_alert = True
+                            else:
+                                tech_notes.append(f"現股上Boll:{upper:.2f} ({diff_b:+.2f}%)")
+        elif (want_5ma or want_boll) and price is not None:
+            need = 19 if want_boll else 4
+            hist, err = get_history(mkt, code, need, itype=itype)
+            if err:
+                warnings.append(f"{display_name} {err}")
+            else:
+                if want_5ma and len(hist) >= 4:
+                    ma5 = (sum(hist[-4:]) + price) / 5.0
+                    diff5 = (price - ma5) / ma5 * 100.0
+                    if price < ma5:
+                        tech_notes.append(f"5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
+                        high_alert = True
+                    else:
+                        tech_notes.append(f"5MA:{ma5:.2f} ({diff5:+.2f}%)")
+                if want_boll and len(hist) >= 19:
+                    boll = calc_upper_boll(hist, price, k=boll_k)
+                    if boll:
+                        _, upper = boll
+                        diff_b = (price - upper) / upper * 100.0
+                        if price > upper:
+                            tech_notes.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
+                            high_alert = True
+                        else:
+                            tech_notes.append(f"上Boll:{upper:.2f} ({diff_b:+.2f}%)")
+
+        suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
+        lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
