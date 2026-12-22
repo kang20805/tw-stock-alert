@@ -1,12 +1,20 @@
 [
   {
-    "stock_id": "2330",
-    "stock_name": "台積電",
-    "stock_market": "tse",
-    "target_warrant_name": "",
-    "warrant_id": "",
-    "warrant_market": "tse",
+    "type": "stock",
+    "id": "2330",
+    "name": "台積電",
+    "market": "tse",
     "alert_pct": 1.5,
     "alert_below_5ma": true
+  },
+  {
+    "type": "warrant",
+    "id": "041234",
+    "name": "台積電權証範例",
+    "market": "tse",
+    "underlying_id": "2330",
+    "underlying_market": "tse",
+    "alert_pct": 5.0,
+    "alert_below_5ma": false
   }
 ]
