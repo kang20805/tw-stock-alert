@@ -1,6 +1,14 @@
 [
   {
     "type": "stock",
+    "id": "0050",
+    "name": "元大台灣50",
+    "market": "tse",
+    "alert_pct": 1.5,
+    "alert_below_5ma": true
+  },
+    {
+    "type": "stock",
     "id": "2330",
     "name": "台積電",
     "market": "tse",
@@ -9,10 +17,10 @@
   },
   {
     "type": "warrant",
-    "id": "041234",
-    "name": "台積電權証範例",
+    "id": "083574",
+    "name": "敬鵬群益63購01",
     "market": "tse",
-    "underlying_id": "2330",
+    "underlying_id": "2355",
     "underlying_market": "tse",
     "alert_pct": 5.0,
     "alert_below_5ma": false
