@@ -224,7 +224,7 @@ def main() -> int:
             continue
 
         q = quotes.get(code)
-        tag = "權" if itype == "warrant" else "股"
+        tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
         if not q:
             missing_quotes.append(f"{name or code}({code})")
             lines.append(f"• [{tag}] {name or code}({code})：查無報價")
