@@ -272,14 +272,28 @@ def main() -> int:
         if pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct):
             txt += " ⚡"
 
-        if itype in ("stock", "index"):
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}")
-
-        tech_notes = []
-        triggered = False
         want_5ma = bool(item.get("alert_below_5ma", itype in ("stock", "index")))
         want_boll = bool(item.get("alert_above_boll", itype in ("stock", "index")))
         boll_k = float(item.get("boll_k", 2.0))
+
+        ma5_val = None
+        ma5_err = None
+        hist_19 = []
+        hist_err = None
+
+        if itype in ("stock", "index"):
+            need = 19 if want_boll else 4
+            hist_19, hist_err = get_history(mkt, code, need, itype=itype)
+            if hist_err:
+                warnings.append(f"{display_name} {hist_err}")
+            elif len(hist_19) >= 4:
+                ma5_val = (sum(hist_19[-4:]) + price) / 5.0
+
+            ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
+
+        tech_notes = []
+        triggered = False
 
         if (want_5ma or want_boll) and itype == "warrant" and str(item.get("underlying_id") or "").strip():
             uid = str(item["underlying_id"]).strip()
@@ -308,28 +322,22 @@ def main() -> int:
                                 tech_notes.append(f"現股上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                                 triggered = True
                                 high_alert = True
-        elif (want_5ma or want_boll):
-            need = 19 if want_boll else 4
-            hist, err = get_history(mkt, code, need, itype=itype)
-            if err:
-                warnings.append(f"{display_name} {err}")
-            else:
-                if want_5ma and len(hist) >= 4:
-                    ma5 = (sum(hist[-4:]) + price) / 5.0
-                    diff5 = (price - ma5) / ma5 * 100.0
-                    if price < ma5:
-                        tech_notes.append(f"5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
+        elif (want_5ma or want_boll) and not hist_err:
+            if want_5ma and ma5_val is not None:
+                diff5 = (price - ma5_val) / ma5_val * 100.0
+                if price < ma5_val:
+                    tech_notes.append(f"5MA:{ma5_val:.2f} 🔻破線({diff5:+.2f}%)")
+                    triggered = True
+                    high_alert = True
+            if want_boll and len(hist_19) >= 19:
+                boll = calc_upper_boll(hist_19, price, k=boll_k)
+                if boll:
+                    _, upper = boll
+                    diff_b = (price - upper) / upper * 100.0
+                    if price > upper:
+                        tech_notes.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                         triggered = True
                         high_alert = True
-                if want_boll and len(hist) >= 19:
-                    boll = calc_upper_boll(hist, price, k=boll_k)
-                    if boll:
-                        _, upper = boll
-                        diff_b = (price - upper) / upper * 100.0
-                        if price > upper:
-                            tech_notes.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
-                            triggered = True
-                            high_alert = True
 
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
