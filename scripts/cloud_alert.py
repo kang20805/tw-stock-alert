@@ -242,7 +242,8 @@ def main() -> int:
             return closes, f"歷史收盤不足 {need_count} 日（取得 {len(closes)} 筆）"
         return closes[-need_count:], None
 
-    lines = []
+    quote_lines = []
+    alert_lines = []
     warnings = []
     high_alert = False
     missing_quotes = []
@@ -270,6 +271,9 @@ def main() -> int:
         alert_pct = item.get("alert_pct")
         if pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct):
             txt += " ⚡"
+
+        if itype in ("stock", "index"):
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}")
 
         tech_notes = []
         triggered = False
@@ -327,22 +331,28 @@ def main() -> int:
                             triggered = True
                             high_alert = True
 
-        if not triggered:
-            continue
-
-        suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
-        lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
+        if triggered:
+            suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
+            alert_lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
 
-    if not lines and not warnings and not is_manual:
+    if not alert_lines and not warnings and not is_manual:
         print("[info] No targets below 5MA or above upper Bollinger band, skip Telegram.")
         return 0
 
     header = ("🔻⚡ " if high_alert else "📈 ") + f"台股提醒・{slot}（{now.strftime('%H:%M')}）"
-    body = "\n".join(lines) if lines else "目前無標的低於 5MA 或高於上布林通道。"
-    parts = [header, body]
+    parts = [header]
+
+    if quote_lines:
+        parts.append("📊 即時報價（大盤／個股）：\n" + "\n".join(quote_lines))
+
+    if alert_lines:
+        parts.append("🔔 觸發訊號：\n" + "\n".join(alert_lines))
+    elif is_manual:
+        parts.append("🔔 觸發訊號：目前無標的低於 5MA 或高於上布林通道。")
+
     if warnings:
         parts.append("⚠️ 告警：\n- " + "\n- ".join(warnings))
 
