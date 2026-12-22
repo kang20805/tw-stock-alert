@@ -210,7 +210,7 @@ def main() -> int:
             err = f"5MA 計算失敗：{exc}"
             ma5_cache[cache_key] = (None, err)
             return None, err
-
+    warnings = []
     lines = []
     high_alert = False
     missing_quotes = []
@@ -271,7 +271,6 @@ def main() -> int:
 
         lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_note}")
 
-    warnings = []
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
 
