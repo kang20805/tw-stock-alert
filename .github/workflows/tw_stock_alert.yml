@@ -1,0 +1,32 @@
+name: TW Stock Warrant Alert
+
+on:
+  schedule:
+    # 台灣時間 09:05 / 11:00 / 13:25 (UTC+8 -> UTC -8)
+    - cron: "5 1 * * 1-5"
+    - cron: "0 3 * * 1-5"
+    - cron: "25 5 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "時段標籤"
+        required: false
+        default: "手動測試"
+
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run stock alert
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SLOT_OVERRIDE: ${{ inputs.slot }}
+        run: python scripts/cloud_alert.py
