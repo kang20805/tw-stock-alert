@@ -23,8 +23,9 @@ MIS_HEADERS = {
 }
 
 CAPITAL_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Referer": "https://iwarrant.capital.com.tw/",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Referer": "https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone=3&wcode=083574",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     "Accept-Encoding": "gzip, deflate",
 }
 
@@ -75,7 +76,7 @@ def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
 def parse_float(v):
     if v is None:
         return None
-    s = str(v).strip().replace(",", "")
+    s = str(v).strip().replace(",", "").replace("%", "")
     if s in ("", "-", "--", "除息", "除權"):
         return None
     try:
@@ -85,7 +86,6 @@ def parse_float(v):
 
 
 def normalize_date_str(raw: str) -> str:
-    """將 YYYY/MM/DD、YYYY-MM-DD、YYYYMMDD 或民國年 YYY/MM/DD 轉為 YYYY-MM-DD。"""
     s = str(raw or "").strip().replace(".", "-").replace("/", "-")
     if not s:
         return ""
@@ -142,10 +142,28 @@ def save_expiry_cache(today_tpe: datetime.date, mapping: dict[str, str]) -> None
         print(f"[warn] 寫入權證到期日快取失敗：{exc}")
 
 
+def _extract_label_pairs(html_text: str) -> dict[str, str]:
+    """從 HTML 表格或相鄰標籤萃取 (label -> value)。"""
+    pairs: dict[str, str] = {}
+    cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", html_text, flags=re.S | re.I)
+    cleaned_cells = [
+        re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", c))).strip()
+        for c in cells
+    ]
+    for i in range(len(cleaned_cells) - 1):
+        k = cleaned_cells[i]
+        v = cleaned_cells[i + 1]
+        if k and v and len(k) <= 30:
+            pairs.setdefault(k, v)
+    return pairs
+
+
 def fetch_capital_warrant_detail(code: str, zone: int = 3) -> dict:
-    """從群益權證分析頁解析到期日與參考/理論價格。"""
+    """從群益權證分析頁解析到期日、履約價、隱波與理論/參考價格。"""
+    debug = (os.environ.get("DEBUG_WARRANT") or "").strip() == "1"
     url = f"https://iwarrant.capital.com.tw/warrants/wAnalysis.aspx?zone={zone}&wcode={urllib.parse.quote(code)}"
     raw = http_get_bytes(url, headers=CAPITAL_HEADERS, timeout=15)
+
     html_text = None
     for enc in ("utf-8", "big5", "cp950"):
         try:
@@ -156,72 +174,117 @@ def fetch_capital_warrant_detail(code: str, zone: int = 3) -> dict:
     if not html_text:
         return {}
 
+    pairs = _extract_label_pairs(html_text)
     plain = re.sub(r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>", " ", html_text, flags=re.S | re.I)
     plain = re.sub(r"<[^>]+>", " ", plain)
     plain = html_lib.unescape(plain)
     plain = re.sub(r"\s+", " ", plain)
 
+    if debug:
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.S | re.I)
+        title = title_m.group(1).strip() if title_m else ""
+        print(f"[debug] {code} zone={zone} len={len(html_text)} title={title!r} snippet={plain[:300]!r}")
+
     expiry = ""
-    for pat in (
-        r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,30}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-        r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,30}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
-    ):
-        m = re.search(pat, plain)
-        if m:
-            norm = normalize_date_str(m.group(1))
+    for k, v in pairs.items():
+        if any(t in k for t in ("到期日", "最後交易日", "存續期間迄")):
+            norm = normalize_date_str(v)
             if norm:
                 expiry = norm
                 break
 
+    if not expiry:
+        for pat in (
+            r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,40}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+            r"(?:到期日|最後交易日|存續期間迄日?)[^0-9]{0,40}(\d{2,3}[/\-.]\d{1,2}[/\-.]\d{1,2})",
+        ):
+            m = re.search(pat, plain)
+            if m:
+                norm = normalize_date_str(m.group(1))
+                if norm:
+                    expiry = norm
+                    break
+
     fair_price = None
-    for pat in (
-        r"(?:理論價|合理價|委買委賣均價|參考價)[^0-9.]{0,25}(\d+(?:\.\d+)?)",
-    ):
-        m = re.search(pat, plain)
-        if m:
-            val = parse_float(m.group(1))
+    for k, v in pairs.items():
+        if any(t in k for t in ("理論價", "合理價", "委買委賣均價")):
+            val = parse_float(v)
             if val is not None and 0 < val < 500:
                 fair_price = val
                 break
 
-    ref_price = None
-    for pat in (
-        r"(?:成交價|最新價|收盤價)[^0-9.]{0,25}(\d+(?:\.\d+)?)",
-    ):
-        m = re.search(pat, plain)
+    if fair_price is None:
+        m = re.search(r"(?:理論價|合理價|委買委賣均價)[^0-9.]{0,35}(\d+(?:\.\d+)?)", plain)
         if m:
             val = parse_float(m.group(1))
             if val is not None and 0 < val < 500:
-                ref_price = val
+                fair_price = val
+
+    strike = None
+    for k, v in pairs.items():
+        if any(t in k for t in ("履約價", "行使價")):
+            val = parse_float(v)
+            if val is not None and val > 0:
+                strike = val
                 break
+
+    iv = None
+    for k, v in pairs.items():
+        if any(t in k for t in ("隱含波動", "隱波")):
+            val = parse_float(v)
+            if val is not None and 0 < val < 300:
+                iv = val / 100.0 if val > 1.5 else val
+                break
+
+    cr = None
+    for k, v in pairs.items():
+        if any(t in k for t in ("行使比例", "執行比例")):
+            val = parse_float(v)
+            if val is not None and val > 0:
+                cr = val if val <= 1.0 else (1.0 / val)
+                break
+
+    is_put = any(t in plain for t in ("認售", "PUT", "Put")) and ("認購" not in plain)
 
     return {
         "expiry_date": expiry,
         "fair_price": fair_price,
-        "ref_price": ref_price,
+        "strike": strike,
+        "iv": iv,
+        "cr": cr,
+        "is_put": is_put,
     }
 
 
+def bs_warrant_price(spot: float, strike: float, days: int, rate: float = 0.017, vol: float = 0.35, is_put: bool = False) -> float | None:
+    if spot <= 0 or strike <= 0 or days <= 0 or vol <= 0:
+        return None
+    t = days / 365.0
+    sqrt_t = math.sqrt(t)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * vol * vol) * t) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+    norm_cdf = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    if not is_put:
+        return spot * norm_cdf(d1) - strike * math.exp(-rate * t) * norm_cdf(d2)
+    return strike * math.exp(-rate * t) * norm_cdf(-d2) - spot * norm_cdf(-d1)
+
+
 def fetch_warrant_info_map(today_tpe: datetime.date, needed_codes: set[str]) -> tuple[dict[str, str], dict[str, dict]]:
-    """自動查詢權證到期日與群益參考/合理價。"""
     if not needed_codes:
         return {}, {}
 
     expiry_map = load_expiry_cache(today_tpe, max_age_days=3)
     detail_map: dict[str, dict] = {}
-    missing = [c for c in sorted(needed_codes) if c not in expiry_map]
-
     fetched_expiry: dict[str, str] = dict(expiry_map)
+
     for idx, code in enumerate(sorted(needed_codes)):
-        if code not in missing and code in detail_map:
-            continue
         if idx > 0:
             time.sleep(0.3)
         best_detail: dict = {}
         for zone in (3, 1, 2):
             try:
                 d = fetch_capital_warrant_detail(code, zone=zone)
-                if d.get("expiry_date") or d.get("fair_price") or d.get("ref_price"):
+                if d.get("expiry_date") or d.get("fair_price") or d.get("strike"):
                     best_detail = d
                     break
             except Exception as exc:
@@ -274,17 +337,17 @@ def extract_manual_expiry_str(item: dict) -> str:
 
 def calc_remaining_days(expiry_str: str, today_tpe: datetime.date) -> tuple[int | None, str]:
     if not expiry_str:
-        return None, "到期日未查到"
+        return None, "到期:查無"
     norm = normalize_date_str(expiry_str)
     if not norm:
-        return None, f"到期日格式錯誤({expiry_str})"
+        return None, f"到期:格式錯({expiry_str})"
     expiry_date = datetime.date.fromisoformat(norm)
     days = (expiry_date - today_tpe).days
     if days > 0:
-        return days, f"剩{days}天({expiry_date.strftime('%m/%d')})"
+        return days, f"到期:{expiry_date.strftime('%m/%d')}(剩{days}天)"
     if days == 0:
-        return 0, f"今日到期({expiry_date.strftime('%m/%d')})"
-    return days, f"已到期{abs(days)}天({expiry_date.strftime('%m/%d')})"
+        return 0, f"到期:{expiry_date.strftime('%m/%d')}(今日到期)"
+    return days, f"到期:{expiry_date.strftime('%m/%d')}(已過{abs(days)}天)"
 
 
 def infer_type(code: str, raw_type: str | None) -> str:
@@ -554,32 +617,43 @@ def main() -> int:
 
         eff_expiry = auto_expiry_map.get(code) or item.get("expiry_date", "")
         rem_days, rem_text = calc_remaining_days(eff_expiry, today_tpe) if itype == "warrant" else (None, "")
-        exp_suffix = f" | {rem_text}" if rem_text else ""
 
         q = quotes.get(code)
         cap_detail = capital_detail_map.get(code) or {}
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
 
-        if not q:
-            if itype == "warrant" and cap_detail.get("ref_price") is not None:
-                price = cap_detail["ref_price"]
-                pct = None
-                mid_price = cap_detail.get("fair_price")
-            else:
-                missing_quotes.append(f"{name or code}({code})")
-                if itype == "warrant":
-                    quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價{exp_suffix}")
-                continue
-        else:
-            price, pct = q.get("price"), q.get("pct")
-            mid_price = q.get("mid_price") or cap_detail.get("fair_price")
-            if price is None and itype == "warrant" and cap_detail.get("ref_price") is not None:
-                price = cap_detail["ref_price"]
+        uid = str(item.get("underlying_id") or "").strip()
+        uq = quotes.get(uid) if uid else None
+        spot_price = uq.get("price") if uq else None
+        spot_str = f" | 現股:{spot_price:.2f}" if (itype == "warrant" and spot_price is not None) else ""
 
-        display_name = name or (q.get("name") if q else "") or code
+        fair_price = cap_detail.get("fair_price")
+        if itype == "warrant" and fair_price is None:
+            strike = parse_float(item.get("strike_price")) or cap_detail.get("strike")
+            cr = parse_float(item.get("exercise_ratio")) or cap_detail.get("cr") or 1.0
+            vol = cap_detail.get("iv") or 0.35
+            if spot_price and strike and rem_days and rem_days > 0:
+                bs_val = bs_warrant_price(spot_price, strike, rem_days, vol=vol, is_put=bool(cap_detail.get("is_put")))
+                if bs_val is not None:
+                    fair_price = bs_val * cr
+
+        if not q:
+            missing_quotes.append(f"{name or code}({code})")
+            if itype == "warrant":
+                fair_txt = f"合理:{fair_price:.2f}" if fair_price is not None else "合理:查無"
+                quote_lines.append(f"• [{tag}] {name or code}({code}) 查無報價 | {fair_txt} | {rem_text}{spot_str}")
+            continue
+
+        display_name = name or q.get("name") or code
+        price, pct = q.get("price"), q.get("pct")
+        mid_price = q.get("mid_price")
+        if fair_price is None:
+            fair_price = mid_price
+
         if price is None:
             if itype == "warrant":
-                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交{exp_suffix}")
+                fair_txt = f"合理:{fair_price:.2f}" if fair_price is not None else "合理:查無"
+                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交 | {fair_txt} | {rem_text}{spot_str}")
             continue
 
         txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
@@ -607,39 +681,37 @@ def main() -> int:
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
             quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
         elif itype == "warrant":
-            fair_str = ""
-            if mid_price is not None and mid_price > 0:
-                diff_fair = (price - mid_price) / mid_price * 100.0
-                fair_str = f" | 合理:{mid_price:.2f}({diff_fair:+.1f}%)"
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{fair_str}{exp_suffix}")
+            if fair_price is not None and fair_price > 0:
+                diff_fair = (price - fair_price) / fair_price * 100.0
+                fair_txt = f"合理:{fair_price:.2f}({diff_fair:+.1f}%)"
+            else:
+                fair_txt = "合理:查無"
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt} | {fair_txt} | {rem_text}{spot_str}")
 
         tech_notes = []
         triggered = False
 
-        uid = str(item.get("underlying_id") or "").strip()
         if (want_5ma or want_boll) and itype == "warrant" and uid:
             umkt = str(item.get("underlying_market") or resolved_mkt.get(uid) or "tse").strip()
-            uq = quotes.get(uid)
-            up = uq.get("price") if uq else None
-            if up is not None:
+            if spot_price is not None:
                 need = 19 if want_boll else 4
                 hist, err = get_history(umkt, uid, need, itype="stock")
                 if err:
                     warnings.append(f"{display_name}(標的 {uid}) {err}")
                 else:
                     if want_5ma and len(hist) >= 4:
-                        ma5 = (sum(hist[-4:]) + up) / 5.0
-                        diff5 = (up - ma5) / ma5 * 100.0
-                        if up < ma5:
+                        ma5 = (sum(hist[-4:]) + spot_price) / 5.0
+                        diff5 = (spot_price - ma5) / ma5 * 100.0
+                        if spot_price < ma5:
                             tech_notes.append(f"現股5MA:{ma5:.2f} 🔻破線({diff5:+.2f}%)")
                             triggered = True
                             high_alert = True
                     if want_boll and len(hist) >= 19:
-                        boll = calc_upper_boll(hist, up, k=boll_k)
+                        boll = calc_upper_boll(hist, spot_price, k=boll_k)
                         if boll:
                             _, upper = boll
-                            diff_b = (up - upper) / upper * 100.0
-                            if up > upper:
+                            diff_b = (spot_price - upper) / upper * 100.0
+                            if spot_price > upper:
                                 tech_notes.append(f"現股上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                                 triggered = True
                                 high_alert = True
