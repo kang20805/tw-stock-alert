@@ -1,18 +1,12 @@
 name: TW Stock Warrant Alert
- 
+
 on:
-  schedule:
-    - cron: "15 1 * * 1-5"       # 台灣時間 09:15
-    - cron: "30 3 * * 1-5"       # 台灣時間 11:30
-    - cron: "05 5 * * 1-5"       # 台灣時間 13:05
-    - cron: "0 6 * * 1-5"        # 台灣時間 14:00
-    - cron: "05 1,2,3,4,5 * * 1-5" # 台灣時間 09:05~13:05 每小時（盤中 5MA / 上布林追蹤）
   workflow_dispatch:
     inputs:
       slot_override:
-        description: "手動測試時段（留空則依時間自動判斷）"
+        description: "指定時段（留空則依台灣時間自動判斷）"
         required: false
-        default: "手動測試"
+        default: ""
       ma5_hourly_mode:
         description: "是否以每小時冷卻模式執行（1 或 0）"
         required: false
@@ -42,19 +36,9 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SLOT_OVERRIDE: ${{ inputs.slot_override }}
-          INPUT_HOURLY_MODE: ${{ inputs.ma5_hourly_mode }}
+          MA5_HOURLY_MODE: ${{ inputs.ma5_hourly_mode }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            export MA5_HOURLY_MODE="${INPUT_HOURLY_MODE:-0}"
-          else
-            UTC_HM=$(date -u +%H:%M)
-            if [[ "$UTC_HM" =~ ^(01:05|02:05|03:05|04:05|05:05)$ ]]; then
-              export MA5_HOURLY_MODE=1
-            else
-              export MA5_HOURLY_MODE=0
-            fi
-          fi
-          echo "EVENT=${{ github.event_name }} MA5_HOURLY_MODE=$MA5_HOURLY_MODE"
+          echo "EVENT=${{ github.event_name }} SLOT_OVERRIDE='$SLOT_OVERRIDE' MA5_HOURLY_MODE='$MA5_HOURLY_MODE'"
           python scripts/cloud_alert.py
 
       - name: Commit alert cooldown state
