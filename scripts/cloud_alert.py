@@ -15,6 +15,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 PORTFOLIO_PATH = BASE_DIR.parent / "portfolio.json"
 EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
+COOLDOWN_PATH = BASE_DIR.parent / "state" / "ma5_cooldown.json"
+MA5_COOLDOWN_SECONDS = 3600  # 1 小時
 
 MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -29,6 +31,21 @@ WEB_HEADERS = {
 }
 
 EXPIRY_KEYS = ("expiry_date", "expire_date", "maturity_date", "due_date", "到期日")
+
+
+def load_ma5_cooldown() -> dict[str, float]:
+    if not COOLDOWN_PATH.exists():
+        return {}
+    try:
+        data = json.loads(COOLDOWN_PATH.read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ma5_cooldown(state: dict[str, float]) -> None:
+    COOLDOWN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    COOLDOWN_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def load_portfolio() -> list[dict]:
@@ -209,7 +226,14 @@ def fetch_histock_detail(code: str) -> dict:
     return out
 
 
-def bs_warrant_price(spot: float, strike: float, days: int, rate: float = 0.017, vol: float = 0.35, is_put: bool = False) -> float | None:
+def bs_warrant_price(
+    spot: float,
+    strike: float,
+    days: int,
+    rate: float = 0.017,
+    vol: float = 0.35,
+    is_put: bool = False,
+) -> float | None:
     if spot <= 0 or strike <= 0 or days <= 0 or vol <= 0:
         return None
     t = days / 365.0
@@ -222,7 +246,9 @@ def bs_warrant_price(spot: float, strike: float, days: int, rate: float = 0.017,
     return strike * math.exp(-rate * t) * norm_cdf(-d2) - spot * norm_cdf(-d1)
 
 
-def fetch_warrant_info_map(today_tpe: datetime.date, needed_codes: set[str]) -> tuple[dict[str, str], dict[str, dict]]:
+def fetch_warrant_info_map(
+    today_tpe: datetime.date, needed_codes: set[str]
+) -> tuple[dict[str, str], dict[str, dict]]:
     if not needed_codes:
         return {}, {}
 
@@ -288,7 +314,9 @@ def extract_manual_expiry_str(item: dict) -> str:
     return ""
 
 
-def calc_remaining_days(expiry_str: str, today_tpe: datetime.date, fallback_days: int | None = None) -> tuple[int | None, str]:
+def calc_remaining_days(
+    expiry_str: str, today_tpe: datetime.date, fallback_days: int | None = None
+) -> tuple[int | None, str]:
     if expiry_str:
         norm = normalize_date_str(expiry_str)
         if norm:
@@ -563,6 +591,7 @@ def main() -> int:
     warnings = []
     high_alert = False
     missing_quotes = []
+    below_5ma_hits: list[tuple[str, str, float, float, float]] = []
 
     for item in portfolio:
         itype = item["type"]
@@ -675,6 +704,7 @@ def main() -> int:
                 diff5 = (price - ma5_val) / ma5_val * 100.0
                 if price < ma5_val:
                     tech_notes.append(f"5MA:{ma5_val:.2f} 🔻破線({diff5:+.2f}%)")
+                    below_5ma_hits.append((code, display_name, price, ma5_val, diff5))
                     triggered = True
                     high_alert = True
             if want_boll and len(hist_19) >= 19:
@@ -701,6 +731,32 @@ def main() -> int:
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
+
+    hourly_mode = (os.environ.get("MA5_HOURLY_MODE") or "").strip() == "1"
+    if hourly_mode:
+        now_ts = now.timestamp()
+        cooldown = load_ma5_cooldown()
+        due_hits = []
+
+        for code, display_name, price, ma5_val, diff5 in below_5ma_hits:
+            last_ts = cooldown.get(code, 0.0)
+            if now_ts - last_ts >= MA5_COOLDOWN_SECONDS:
+                due_hits.append((code, display_name, price, ma5_val, diff5))
+                cooldown[code] = now_ts
+
+        save_ma5_cooldown(cooldown)
+
+        if not due_hits:
+            print("[info] Hourly 5MA mode: no due stocks below 5MA, skip Telegram.")
+            return 0
+
+        lines = [
+            f"• {name}({code}) {price:.2f} | 5MA:{ma5:.2f} ({diff:+.2f}%)"
+            for code, name, price, ma5, diff in due_hits
+        ]
+        msg = f"🔻 盤中 5MA 追蹤（每小時）・{now.strftime('%H:%M')}\n\n" + "\n".join(lines)
+        send_telegram(msg, silent=False)
+        return 0
 
     if not alert_lines and not warnings and not is_manual:
         print("[info] No targets below 5MA or above upper Bollinger band, skip Telegram.")
