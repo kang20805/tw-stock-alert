@@ -513,23 +513,27 @@ def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
         ask1 = parse_float(str(row.get("a") or "").split("_")[0])
         mid_price = (bid1 + ask1) / 2 if (bid1 is not None and ask1 is not None) else None
         prev = parse_float(row.get("y"))
-        price = last_trade if last_trade is not None else (mid_price if mid_price is not None else prev)
+        has_trade = last_trade is not None
+        price = last_trade if has_trade else (mid_price if mid_price is not None else prev)
 
         pct = ((price - prev) / prev * 100.0) if (price is not None and prev) else None
         t_str = str(row.get("t") or "").strip()
         name = str(row.get("n") or "").strip()
 
         existing = quotes.get(code)
-        score_new = (1 if price is not None else 0, 1 if t_str else 0)
+        score_new = (1 if has_trade else 0, 1 if price is not None else 0, 1 if t_str else 0)
         score_old = (
-            (1 if existing.get("price") is not None else 0, 1 if existing.get("time") else 0)
+            (1 if existing.get("has_trade") else 0, 1 if existing.get("price") is not None else 0, 1 if existing.get("time") else 0)
             if existing
-            else (-1, -1)
+            else (-1, -1, -1)
         )
         if score_new >= score_old:
             quotes[code] = {
                 "name": name,
                 "price": price,
+                "has_trade": has_trade,
+                "bid1": bid1,
+                "ask1": ask1,
                 "prev": prev,
                 "mid_price": mid_price,
                 "pct": pct,
@@ -655,22 +659,44 @@ def main() -> int:
         display_name = name or (q.get("name") if q else "") or code
         price = q.get("price") if q else None
         pct = q.get("pct") if q else None
+        has_trade = bool(q.get("has_trade")) if q else False
 
-        if price is None:
+        if itype == "warrant":
+            fair_txt = f"{fair_label}:{fair_price:.2f}" if fair_price is not None else "合理:查無"
             if not q:
                 missing_quotes.append(f"{display_name}({code})")
-            if itype == "warrant":
-                fair_txt = f"{fair_label}:{fair_price:.2f}" if fair_price is not None else "合理:查無"
-                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交 | {fair_txt} | {rem_text}{spot_str}")
+                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交(查無報價) | {fair_txt} | {rem_text}{spot_str}")
+                continue
+            if has_trade and price is not None:
+                txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
+                alert_pct = item.get("alert_pct")
+                pct_hit = pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct)
+                if pct_hit:
+                    txt += " ⚡"
+                if fair_price is not None and fair_price > 0:
+                    diff_fair = (price - fair_price) / fair_price * 100.0
+                    fair_txt = f"{fair_label}:{fair_price:.2f}({diff_fair:+.1f}%)"
+                quote_lines.append(f"• [{tag}] {display_name}({code}) {txt} | {fair_txt} | {rem_text}{spot_str}")
             else:
+                ref_parts = []
+                if q.get("mid_price") is not None:
+                    ref_parts.append(f"中價:{q['mid_price']:.2f}")
+                elif q.get("prev") is not None:
+                    ref_parts.append(f"昨收:{q['prev']:.2f}")
+                ref_txt = f"無成交({','.join(ref_parts)})" if ref_parts else "無成交"
+                quote_lines.append(f"• [{tag}] {display_name}({code}) {ref_txt} | {fair_txt} | {rem_text}{spot_str}")
+                pct_hit = False
+        else:
+            if price is None:
+                if not q:
+                    missing_quotes.append(f"{display_name}({code})")
                 quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交")
-            continue
-
-        txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
-        alert_pct = item.get("alert_pct")
-        pct_hit = pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct)
-        if pct_hit:
-            txt += " ⚡"
+                continue
+            txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
+            alert_pct = item.get("alert_pct")
+            pct_hit = pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct)
+            if pct_hit:
+                txt += " ⚡"
 
         want_5ma = bool(item.get("alert_below_5ma", itype in ("stock", "index")))
         want_boll = bool(item.get("alert_above_boll", itype in ("stock", "index")))
@@ -690,13 +716,6 @@ def main() -> int:
 
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
             quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
-        elif itype == "warrant":
-            if fair_price is not None and fair_price > 0:
-                diff_fair = (price - fair_price) / fair_price * 100.0
-                fair_txt = f"{fair_label}:{fair_price:.2f}({diff_fair:+.1f}%)"
-            else:
-                fair_txt = "合理:查無"
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt} | {fair_txt} | {rem_text}{spot_str}")
 
         tech_notes = []
         triggered = False
