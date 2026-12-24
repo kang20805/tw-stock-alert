@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -17,6 +18,7 @@ PORTFOLIO_PATH = BASE_DIR.parent / "portfolio.json"
 EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
 COOLDOWN_PATH = BASE_DIR.parent / "state" / "alert_cooldown.json"
 LEGACY_MA5_COOLDOWN_PATH = BASE_DIR.parent / "state" / "ma5_cooldown.json"
+HIST_CACHE_PATH = BASE_DIR.parent / "state" / "hist_cache.json"
 ALERT_COOLDOWN_SECONDS = 3600  # 1 小時
 
 MIS_HEADERS = {
@@ -58,6 +60,36 @@ def save_alert_cooldown(state: dict[str, dict[str, float]]) -> None:
     COOLDOWN_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def load_daily_hist_cache(today_tpe: datetime.date) -> dict[str, list[float]]:
+    if not HIST_CACHE_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(HIST_CACHE_PATH.read_text(encoding="utf-8"))
+        if str(payload.get("date") or "") != today_tpe.isoformat():
+            return {}
+        items = payload.get("items") or {}
+        out: dict[str, list[float]] = {}
+        for k, vals in items.items():
+            if isinstance(vals, list) and vals:
+                out[str(k)] = [float(x) for x in vals]
+        return out
+    except Exception:
+        return {}
+
+
+def save_daily_hist_cache(today_tpe: datetime.date, items: dict[str, list[float]]) -> None:
+    if not items:
+        return
+    try:
+        HIST_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        HIST_CACHE_PATH.write_text(
+            json.dumps({"date": today_tpe.isoformat(), "items": items}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        print(f"[warn] 寫入歷史收盤快取失敗：{exc}")
+
+
 def filter_due_hits(
     hits: list[tuple[str, str, float, float, float]],
     bucket: dict[str, float],
@@ -94,21 +126,42 @@ def detect_slot(now_tpe: datetime.datetime) -> str:
     return "尾盤"
 
 
-def http_get_bytes(url: str, headers: dict | None = None, timeout: int = 15) -> bytes:
-    req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        enc = (resp.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
-            try:
-                raw = gzip.decompress(raw)
-            except Exception:
-                pass
-        return raw
+def http_get_bytes(
+    url: str,
+    headers: dict | None = None,
+    timeout: int = 22,
+    retries: int = 3,
+    backoff: float = 1.5,
+) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception:
+                        pass
+                return raw
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
+                raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt == retries - 1:
+                raise
+        sleep_sec = backoff * (2**attempt)
+        print(f"[warn] HTTP retry {attempt + 1}/{retries - 1} in {sleep_sec:.1f}s ({url[:75]}): {last_exc}")
+        time.sleep(sleep_sec)
+    raise last_exc or RuntimeError("HTTP request failed")
 
 
-def http_get_json(url: str, headers: dict | None = None, timeout: int = 15):
-    raw = http_get_bytes(url, headers=headers, timeout=timeout).decode("utf-8", errors="replace").strip()
+def http_get_json(url: str, headers: dict | None = None, timeout: int = 22, retries: int = 3):
+    raw = http_get_bytes(url, headers=headers, timeout=timeout, retries=retries).decode("utf-8", errors="replace").strip()
     if not raw:
         return None
     return json.loads(raw)
@@ -202,7 +255,7 @@ def _plain_text(html_text: str) -> str:
 def fetch_cmoney_detail(code: str) -> dict:
     url = f"https://www.cmoney.tw/finance/warrantsquery.aspx?warrant={urllib.parse.quote(code)}"
     headers = dict(WEB_HEADERS, Referer="https://www.cmoney.tw/finance/")
-    html_text = _decode_html(http_get_bytes(url, headers=headers, timeout=15))
+    html_text = _decode_html(http_get_bytes(url, headers=headers, timeout=15, retries=2))
     if not html_text:
         return {}
     plain = _plain_text(html_text)
@@ -225,7 +278,7 @@ def fetch_cmoney_detail(code: str) -> dict:
 def fetch_histock_detail(code: str) -> dict:
     url = f"https://histock.tw/stock/warrantinfo.aspx?no={urllib.parse.quote(code)}"
     headers = dict(WEB_HEADERS, Referer="https://histock.tw/")
-    html_text = _decode_html(http_get_bytes(url, headers=headers, timeout=15))
+    html_text = _decode_html(http_get_bytes(url, headers=headers, timeout=15, retries=2))
     if not html_text:
         return {}
     plain = _plain_text(html_text)
@@ -291,6 +344,8 @@ def fetch_warrant_info_map(
                 for k, v in d.items():
                     if v is not None and v != "" and k not in merged:
                         merged[k] = v
+                if merged.get("expiry_date") and merged.get("fair_price") is not None:
+                    break
             except Exception as exc:
                 print(f"[warn] {fn.__name__} 查詢失敗 ({code})：{exc}")
         if merged:
@@ -306,7 +361,7 @@ def fetch_warrant_info_map(
         ]
         for url in backup_urls:
             try:
-                data = http_get_json(url, timeout=15)
+                data = http_get_json(url, timeout=18, retries=2)
                 if isinstance(data, list):
                     for row in data:
                         if not isinstance(row, dict):
@@ -418,7 +473,7 @@ def fetch_prev_closes(
     for y, m in reversed(months_to_check):
         if itype == "index" and code.lower() == "t00":
             url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={y}{m:02d}01&response=json"
-            data = http_get_json(url, timeout=15)
+            data = http_get_json(url, timeout=22, retries=3)
             if not isinstance(data, dict):
                 continue
             fields = data.get("fields") or []
@@ -433,7 +488,7 @@ def fetch_prev_closes(
                     closes.append(val)
         elif market == "tse":
             url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={y}{m:02d}01&stockNo={code}"
-            data = http_get_json(url, timeout=15)
+            data = http_get_json(url, timeout=22, retries=3)
             for row in data.get("data", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
                     continue
@@ -445,7 +500,7 @@ def fetch_prev_closes(
         else:
             tw_y = y - 1911
             url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={tw_y}/{m:02d}&stkno={code}"
-            data = http_get_json(url, timeout=15)
+            data = http_get_json(url, timeout=22, retries=3)
             for row in data.get("aaData", []) if isinstance(data, dict) else []:
                 if not isinstance(row, list) or len(row) < 7:
                     continue
@@ -468,42 +523,61 @@ def calc_upper_boll(prev19: list[float], price: float, k: float = 2.0) -> tuple[
     return mid, upper
 
 
+def _query_mis_channels(channels: list[tuple[str, str]]) -> list[dict]:
+    ex_ch = "|".join(f"{m}_{c}.tw" for m, c in channels)
+    url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch={ex_ch}"
+    data = http_get_json(url, headers=MIS_HEADERS, timeout=22, retries=3)
+    if not isinstance(data, dict) or "msgArray" not in data:
+        raise RuntimeError("MIS 回傳缺少 msgArray 欄位")
+    return data.get("msgArray") or []
+
+
 def fetch_quotes_auto(portfolio: list[dict]) -> tuple[dict, dict[str, str]]:
-    channels: list[tuple[str, str, str]] = []
+    channels: list[tuple[str, str]] = []
     for item in portfolio:
         code = str(item["id"]).strip()
         itype = item["type"]
         if item["_explicit_market"] and item["market"]:
-            channels.append((item["market"], code, code))
+            channels.append((item["market"], code))
         elif itype == "index" and code.lower() == "t00":
-            channels.append(("tse", code, code))
+            channels.append(("tse", code))
         else:
-            channels.append(("tse", code, code))
-            channels.append(("otc", code, code))
+            channels.append(("tse", code))
+            channels.append(("otc", code))
 
         uid = str(item.get("underlying_id") or "").strip()
         if uid:
             umkt = str(item.get("underlying_market") or "").strip().lower()
             if umkt in ("tse", "otc"):
-                channels.append((umkt, uid, uid))
+                channels.append((umkt, uid))
             else:
-                channels.append(("tse", uid, uid))
-                channels.append(("otc", uid, uid))
+                channels.append(("tse", uid))
+                channels.append(("otc", uid))
 
-    dedup = list(dict.fromkeys((m, c) for m, c, _ in channels if m and c))
+    dedup = list(dict.fromkeys((m, c) for m, c in channels if m and c))
     if not dedup:
         return {}, {}
 
-    ex_ch = "|".join(f"{m}_{c}.tw" for m, c in dedup)
-    url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch={ex_ch}"
-    data = http_get_json(url, headers=MIS_HEADERS, timeout=15)
-    if not isinstance(data, dict) or "msgArray" not in data:
-        raise RuntimeError("MIS 回傳缺少 msgArray 欄位")
+    rows: list[dict] = []
+    try:
+        rows = _query_mis_channels(dedup)
+    except Exception as batch_exc:
+        print(f"[warn] MIS 整批查詢逾時或失敗，改採分批逐檔容錯查詢：{batch_exc}")
+        last_err: Exception | None = batch_exc
+        for m, c in dedup:
+            try:
+                time.sleep(0.3)
+                rows.extend(_query_mis_channels([(m, c)]))
+            except Exception as single_exc:
+                last_err = single_exc
+                print(f"[warn] MIS 單檔查詢失敗 ({m}_{c})：{single_exc}")
+        if not rows:
+            raise last_err or RuntimeError("MIS 全部通道查詢失敗")
 
     quotes: dict[str, dict] = {}
     resolved_mkt: dict[str, str] = {}
 
-    for row in data.get("msgArray", []):
+    for row in rows:
         code = str(row.get("c") or "").strip()
         ex = str(row.get("ex") or "").strip().lower()
         if not code:
@@ -559,12 +633,23 @@ def send_telegram(text: str, silent: bool = False) -> None:
             "disable_notification": "true" if silent else "false",
         }
     ).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if not body.get("ok"):
-            raise RuntimeError(f"Telegram API 錯誤：{body}")
-    print("[info] Telegram sent successfully.")
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=payload, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if not body.get("ok"):
+                    raise RuntimeError(f"Telegram API 錯誤：{body}")
+            print("[info] Telegram sent successfully.")
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 2:
+                raise
+            time.sleep(1.5 * (2**attempt))
+    raise last_exc or RuntimeError("Telegram send failed")
 
 
 def main() -> int:
@@ -595,19 +680,31 @@ def main() -> int:
         print("No intraday timestamp (likely holiday), skip.")
         return 0
 
+    persisted_hist = load_daily_hist_cache(today_tpe)
+    hist_dirty = False
     hist_cache: dict[tuple[str, str, str], tuple[list[float], str | None]] = {}
 
     def get_history(mkt: str, code: str, need_count: int, itype: str = "stock") -> tuple[list[float], str | None]:
+        nonlocal hist_dirty
         eff_mkt = mkt or resolved_mkt.get(code) or "tse"
         cache_key = (itype, eff_mkt, code)
+        persist_key = f"{itype}:{eff_mkt}:{code}"
+
         if cache_key not in hist_cache:
-            try:
-                if hist_cache:
-                    time.sleep(0.4)
-                closes = fetch_prev_closes(eff_mkt, code, today_tpe, count=19, itype=itype)
-                hist_cache[cache_key] = (closes, None)
-            except Exception as exc:
-                hist_cache[cache_key] = ([], f"歷史收盤抓取失敗：{exc}")
+            cached_closes = persisted_hist.get(persist_key)
+            if cached_closes and len(cached_closes) >= need_count:
+                hist_cache[cache_key] = (cached_closes, None)
+            else:
+                try:
+                    if hist_cache:
+                        time.sleep(0.4)
+                    closes = fetch_prev_closes(eff_mkt, code, today_tpe, count=19, itype=itype)
+                    hist_cache[cache_key] = (closes, None)
+                    if closes:
+                        persisted_hist[persist_key] = closes
+                        hist_dirty = True
+                except Exception as exc:
+                    hist_cache[cache_key] = ([], f"歷史收盤抓取失敗：{exc}")
         closes, err = hist_cache[cache_key]
         if err:
             return [], err
@@ -774,6 +871,9 @@ def main() -> int:
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
             alert_lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
+
+    if hist_dirty:
+        save_daily_hist_cache(today_tpe, persisted_hist)
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
