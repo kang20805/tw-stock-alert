@@ -51,3 +51,4 @@ jobs:
             git pull --rebase --autostash origin HEAD || true
             git push
           fi
+git add -A state/alert_cooldown.json state/ma5_cooldown.json state/hist_cache.json 2>/dev/null || true
