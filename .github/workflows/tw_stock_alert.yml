@@ -45,7 +45,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A state/alert_cooldown.json state/ma5_cooldown.json state/hist_cache.json 2>/dev/null || true
+          git add -A state/alert_cooldown.json state/ma5_cooldown.json state/hist_cache.json state/name_cache.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: update 5MA and upper Boll cooldown state"
             git pull --rebase --autostash origin HEAD || true
