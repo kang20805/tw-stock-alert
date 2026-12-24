@@ -19,6 +19,7 @@ EXPIRY_CACHE_PATH = BASE_DIR / "warrant_expiry_cache.json"
 COOLDOWN_PATH = BASE_DIR.parent / "state" / "alert_cooldown.json"
 LEGACY_MA5_COOLDOWN_PATH = BASE_DIR.parent / "state" / "ma5_cooldown.json"
 HIST_CACHE_PATH = BASE_DIR.parent / "state" / "hist_cache.json"
+NAME_CACHE_PATH = BASE_DIR.parent / "state" / "name_cache.json"
 ALERT_COOLDOWN_SECONDS = 3600  # 1 小時
 
 MIS_HEADERS = {
@@ -88,6 +89,29 @@ def save_daily_hist_cache(today_tpe: datetime.date, items: dict[str, list[float]
         )
     except Exception as exc:
         print(f"[warn] 寫入歷史收盤快取失敗：{exc}")
+
+
+def load_name_cache() -> dict[str, str]:
+    if not NAME_CACHE_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(NAME_CACHE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+    except Exception:
+        return {}
+
+
+def save_name_cache(mapping: dict[str, str]) -> None:
+    clean = {str(k).strip(): str(v).strip() for k, v in mapping.items() if str(k).strip() and str(v).strip()}
+    if not clean:
+        return
+    try:
+        NAME_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        NAME_CACHE_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"[warn] 寫入名稱快取失敗：{exc}")
 
 
 def filter_due_hits(
@@ -252,6 +276,18 @@ def _plain_text(html_text: str) -> str:
     return re.sub(r"\s+", " ", plain).strip()
 
 
+def _extract_title_name(html_text: str, code: str) -> str:
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.S | re.I)
+    if not m_title:
+        return ""
+    t = html_lib.unescape(m_title.group(1)).strip()
+    t = re.split(r"[-|｜_—]", t)[0].strip()
+    t = re.sub(rf"\(?{re.escape(code)}\)?", "", t).strip()
+    if len(t) >= 2 and "權證查詢" not in t and "Error" not in t:
+        return t
+    return ""
+
+
 def fetch_cmoney_detail(code: str) -> dict:
     url = f"https://www.cmoney.tw/finance/warrantsquery.aspx?warrant={urllib.parse.quote(code)}"
     headers = dict(WEB_HEADERS, Referer="https://www.cmoney.tw/finance/")
@@ -260,6 +296,10 @@ def fetch_cmoney_detail(code: str) -> dict:
         return {}
     plain = _plain_text(html_text)
     out: dict = {}
+
+    title_name = _extract_title_name(html_text, code)
+    if title_name:
+        out["name"] = title_name
 
     m_exp = re.search(r"(?:到期日|最後交易日)[^0-9]{0,25}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})", plain)
     if m_exp:
@@ -283,6 +323,10 @@ def fetch_histock_detail(code: str) -> dict:
         return {}
     plain = _plain_text(html_text)
     out: dict = {}
+
+    title_name = _extract_title_name(html_text, code)
+    if title_name:
+        out["name"] = title_name
 
     m_exp = re.search(r"(?:到期日|最後交易日)[^0-9]{0,25}(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})", plain)
     if m_exp:
@@ -344,7 +388,7 @@ def fetch_warrant_info_map(
                 for k, v in d.items():
                     if v is not None and v != "" and k not in merged:
                         merged[k] = v
-                if merged.get("expiry_date") and merged.get("fair_price") is not None:
+                if merged.get("expiry_date") and merged.get("fair_price") is not None and merged.get("name"):
                     break
             except Exception as exc:
                 print(f"[warn] {fn.__name__} 查詢失敗 ({code})：{exc}")
@@ -379,6 +423,9 @@ def fetch_warrant_info_map(
                         norm = normalize_date_str(str(raw_exp))
                         if norm:
                             fetched_expiry[code] = norm
+                        wname = str(row.get("權證名稱") or row.get("WarrantName") or row.get("Name") or "").strip()
+                        if wname:
+                            detail_map.setdefault(code, {}).setdefault("name", wname)
             except Exception as exc:
                 print(f"[warn] 備援到期日查詢失敗 ({url})：{exc}")
 
@@ -684,6 +731,9 @@ def main() -> int:
     hist_dirty = False
     hist_cache: dict[tuple[str, str, str], tuple[list[float], str | None]] = {}
 
+    name_cache = load_name_cache()
+    name_dirty = False
+
     def get_history(mkt: str, code: str, need_count: int, itype: str = "stock") -> tuple[list[float], str | None]:
         nonlocal hist_dirty
         eff_mkt = mkt or resolved_mkt.get(code) or "tse"
@@ -753,7 +803,15 @@ def main() -> int:
                     fair_price = bs_val * cr
                     fair_label = "BS"
 
-        display_name = name or (q.get("name") if q else "") or code
+        mis_name = (q.get("name") if q else "") or ""
+        w_name = str(w_detail.get("name") or "").strip()
+        default_name = "加權指數" if (itype == "index" and code.lower() == "t00") else ""
+        auto_name = mis_name or w_name or name_cache.get(code, "") or default_name
+        display_name = name or auto_name or code
+        if auto_name and name_cache.get(code) != auto_name:
+            name_cache[code] = auto_name
+            name_dirty = True
+
         price = q.get("price") if q else None
         pct = q.get("pct") if q else None
         has_trade = bool(q.get("has_trade")) if q else False
@@ -874,6 +932,8 @@ def main() -> int:
 
     if hist_dirty:
         save_daily_hist_cache(today_tpe, persisted_hist)
+    if name_dirty:
+        save_name_cache(name_cache)
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
