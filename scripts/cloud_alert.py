@@ -288,6 +288,64 @@ def _extract_title_name(html_text: str, code: str) -> str:
     return ""
 
 
+def fetch_yahoo_quote(code: str) -> dict | None:
+    """備援查詢 Yahoo 股市即時成交價（https://tw.stock.yahoo.com/quote/{code}.TW）"""
+    url = f"https://tw.stock.yahoo.com/quote/{urllib.parse.quote(code)}.TW"
+    headers = dict(WEB_HEADERS, Referer="https://tw.stock.yahoo.com/")
+    try:
+        html_text = _decode_html(http_get_bytes(url, headers=headers, timeout=15, retries=2))
+    except Exception as exc:
+        print(f"[warn] Yahoo 查價失敗 ({code})：{exc}")
+        return None
+    if not html_text:
+        return None
+
+    price = None
+    pct = None
+    name = ""
+
+    # 1) 嘗試從內嵌 JSON 擷取 regularMarketPrice / regularMarketChangePercent / symbolName
+    m_price = re.search(r'"regularMarketPrice"\s*:\s*\{[^}]*"raw"\s*:\s*([0-9.]+)', html_text)
+    if not m_price:
+        m_price = re.search(r'"regularMarketPrice"\s*:\s*([0-9.]+)', html_text)
+    if m_price:
+        price = parse_float(m_price.group(1))
+
+    m_pct = re.search(r'"regularMarketChangePercent"\s*:\s*\{[^}]*"raw"\s*:\s*(-?[0-9.]+)', html_text)
+    if not m_pct:
+        m_pct = re.search(r'"regularMarketChangePercent"\s*:\s*(-?[0-9.]+)', html_text)
+    if m_pct:
+        pct = parse_float(m_pct.group(1))
+
+    m_name = re.search(r'"(?:shortName|longName|symbolName|stockName)"\s*:\s*"([^"]+)"', html_text)
+    if m_name:
+        name = html_lib.unescape(m_name.group(1)).strip()
+
+    # 2) 若 JSON 結構變動，退回純文字 / 標題解析
+    if price is None:
+        plain = _plain_text(html_text)
+        m_txt = re.search(rf"{re.escape(code)}[^0-9]{{0,20}}([0-9]+(?:\.[0-9]+)?)\s*([+-]?[0-9]+(?:\.[0-9]+)?%)", plain)
+        if m_txt:
+            price = parse_float(m_txt.group(1))
+            pct = parse_float(m_txt.group(2))
+
+    if not name:
+        title_name = _extract_title_name(html_text, code)
+        if title_name:
+            name = title_name.replace(".TW", "").strip()
+
+    if price is None:
+        return None
+
+    return {
+        "name": name,
+        "price": price,
+        "has_trade": True,
+        "pct": pct,
+        "source": "yahoo",
+    }
+
+
 def fetch_cmoney_detail(code: str) -> dict:
     url = f"https://www.cmoney.tw/finance/warrantsquery.aspx?warrant={urllib.parse.quote(code)}"
     headers = dict(WEB_HEADERS, Referer="https://www.cmoney.tw/finance/")
@@ -815,15 +873,34 @@ def main() -> int:
         price = q.get("price") if q else None
         pct = q.get("pct") if q else None
         has_trade = bool(q.get("has_trade")) if q else False
+        yahoo_used = False
+
+        # 權證或 MIS 無成交時，退回 Yahoo 股市查即時成交
+        if itype == "warrant" and (not q or not has_trade or price is None):
+            yq = fetch_yahoo_quote(code)
+            if yq and yq.get("price") is not None:
+                price = yq["price"]
+                has_trade = True
+                yahoo_used = True
+                if yq.get("pct") is not None:
+                    pct = yq["pct"]
+                elif q and q.get("prev"):
+                    pct = (price - q["prev"]) / q["prev"] * 100.0
+                if not name and not mis_name and yq.get("name"):
+                    display_name = yq["name"]
+                    name_cache[code] = yq["name"]
+                    name_dirty = True
 
         if itype == "warrant":
             fair_txt = f"{fair_label}:{fair_price:.2f}" if fair_price is not None else "合理:查無"
-            if not q:
+            if not q and not yahoo_used:
                 missing_quotes.append(f"{display_name}({code})")
                 quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交(查無報價) | {fair_txt} | {rem_text}{spot_str}")
                 continue
             if has_trade and price is not None:
                 txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
+                if yahoo_used:
+                    txt += " [Y]"
                 alert_pct = item.get("alert_pct")
                 pct_hit = pct is not None and alert_pct is not None and abs(pct) >= float(alert_pct)
                 if pct_hit:
