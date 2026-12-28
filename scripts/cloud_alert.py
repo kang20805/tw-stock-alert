@@ -289,7 +289,6 @@ def _extract_title_name(html_text: str, code: str) -> str:
 
 
 def fetch_yahoo_quote(code: str) -> dict | None:
-    """備援查詢 Yahoo 股市即時成交價（https://tw.stock.yahoo.com/quote/{code}.TW）"""
     url = f"https://tw.stock.yahoo.com/quote/{urllib.parse.quote(code)}.TW"
     headers = dict(WEB_HEADERS, Referer="https://tw.stock.yahoo.com/")
     try:
@@ -304,7 +303,6 @@ def fetch_yahoo_quote(code: str) -> dict | None:
     pct = None
     name = ""
 
-    # 1) 嘗試從內嵌 JSON 擷取 regularMarketPrice / regularMarketChangePercent / symbolName
     m_price = re.search(r'"regularMarketPrice"\s*:\s*\{[^}]*"raw"\s*:\s*([0-9.]+)', html_text)
     if not m_price:
         m_price = re.search(r'"regularMarketPrice"\s*:\s*([0-9.]+)', html_text)
@@ -321,7 +319,6 @@ def fetch_yahoo_quote(code: str) -> dict | None:
     if m_name:
         name = html_lib.unescape(m_name.group(1)).strip()
 
-    # 2) 若 JSON 結構變動，退回純文字 / 標題解析
     if price is None:
         plain = _plain_text(html_text)
         m_txt = re.search(rf"{re.escape(code)}[^0-9]{{0,20}}([0-9]+(?:\.[0-9]+)?)\s*([+-]?[0-9]+(?:\.[0-9]+)?%)", plain)
@@ -827,6 +824,7 @@ def main() -> int:
     missing_quotes = []
     below_5ma_hits: list[tuple[str, str, float, float, float]] = []
     above_boll_hits: list[tuple[str, str, float, float, float]] = []
+    hourly_signal_by_code: dict[str, list[str]] = {}
 
     for item in portfolio:
         itype = item["type"]
@@ -875,7 +873,6 @@ def main() -> int:
         has_trade = bool(q.get("has_trade")) if q else False
         yahoo_used = False
 
-        # 權證或 MIS 無成交時，退回 Yahoo 股市查即時成交
         if itype == "warrant" and (not q or not has_trade or price is None):
             yq = fetch_yahoo_quote(code)
             if yq and yq.get("price") is not None:
@@ -951,6 +948,7 @@ def main() -> int:
 
         tech_notes = []
         triggered = False
+        item_hourly_parts = []
 
         if (want_5ma or want_boll) and itype == "warrant" and uid:
             umkt = str(item.get("underlying_market") or resolved_mkt.get(uid) or "tse").strip()
@@ -982,6 +980,7 @@ def main() -> int:
                 if price < ma5_val:
                     tech_notes.append(f"5MA:{ma5_val:.2f} 🔻破線({diff5:+.2f}%)")
                     below_5ma_hits.append((code, display_name, price, ma5_val, diff5))
+                    item_hourly_parts.append(f"🔻破線({diff5:+.2f}%)")
                     triggered = True
                     high_alert = True
             if want_boll and len(hist_19) >= 19:
@@ -992,6 +991,7 @@ def main() -> int:
                     if price > upper:
                         tech_notes.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                         above_boll_hits.append((code, display_name, price, upper, diff_b))
+                        item_hourly_parts.append(f"上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
                         triggered = True
                         high_alert = True
 
@@ -1006,6 +1006,13 @@ def main() -> int:
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
             alert_lines.append(f"• [{tag}] {display_name}({code}) {txt}{suffix}")
+            if itype in ("stock", "index"):
+                parts_h = []
+                if pct_hit:
+                    parts_h.append("⚡")
+                parts_h.extend(item_hourly_parts)
+                if parts_h:
+                    hourly_signal_by_code[code] = parts_h
 
     if hist_dirty:
         save_daily_hist_cache(today_tpe, persisted_hist)
@@ -1027,18 +1034,46 @@ def main() -> int:
             print("[info] Hourly mode: no due 5MA or upper Boll alerts, skip Telegram.")
             return 0
 
+        due_5ma_codes = {c for c, *_ in due_5ma}
+        due_boll_codes = {c for c, *_ in due_boll}
+        due_codes = due_5ma_codes | due_boll_codes
+
+        # 依 portfolio 順序整理每位標的要顯示的精簡訊號（只留觸發訊號，不重複印股價與 5MA）
+        compact_by_code: dict[str, list[str]] = {}
+        for item in portfolio:
+            code = item["id"]
+            if code not in due_codes:
+                continue
+            segs: list[str] = []
+            raw_parts = hourly_signal_by_code.get(code) or []
+            has_bolt = "⚡" in raw_parts
+            if code in due_boll_codes:
+                boll_hit = next((h for h in above_boll_hits if h[0] == code), None)
+                if boll_hit:
+                    _, _, _, upper, diff_b = boll_hit
+                    bolt = "⚡ | " if has_bolt else ""
+                    segs.append(f"{bolt}上Boll:{upper:.2f} 🚀超上軌({diff_b:+.2f}%)")
+            if code in due_5ma_codes:
+                ma5_hit = next((h for h in below_5ma_hits if h[0] == code), None)
+                if ma5_hit:
+                    _, _, _, _, diff5 = ma5_hit
+                    bolt = "⚡ " if (has_bolt and code not in due_boll_codes) else ""
+                    segs.append(f"{bolt}🔻破線({diff5:+.2f}%)")
+            if segs:
+                compact_by_code[code] = segs
+
         sections = [f"⏱️ 盤中即時追蹤（每小時去重）・{now.strftime('%H:%M')}"]
         if due_boll:
-            lines = [
-                f"• {name}({code}) {price:.2f} | 上Boll:{upper:.2f} ({diff:+.2f}%)"
-                for code, name, price, upper, diff in due_boll
-            ]
+            lines = []
+            for code, name, *_ in due_boll:
+                sig = " | ".join(compact_by_code.get(code) or [])
+                lines.append(f"• {name}({code}) {sig}".strip())
             sections.append("🚀 高於上布林線：\n" + "\n".join(lines))
         if due_5ma:
-            lines = [
-                f"• {name}({code}) {price:.2f} | 5MA:{ma5:.2f} ({diff:+.2f}%)"
-                for code, name, price, ma5, diff in due_5ma
-            ]
+            lines = []
+            for code, name, *_ in due_5ma:
+                sig = " | ".join(compact_by_code.get(code) or [])
+                lines.append(f"• {name}({code}) {sig}".strip())
             sections.append("🔻 低於 5MA：\n" + "\n".join(lines))
 
         send_telegram("\n\n".join(sections), silent=False)
