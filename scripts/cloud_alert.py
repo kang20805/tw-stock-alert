@@ -913,6 +913,7 @@ def main() -> int:
 
     quote_lines = []
     alert_lines = []
+    industry_lines = []
     warnings = []
     high_alert = False
     missing_quotes = []
@@ -963,6 +964,9 @@ def main() -> int:
         if auto_name and name_cache.get(code) != auto_name:
             name_cache[code] = auto_name
             name_dirty = True
+
+        if itype == "stock" and industry_txt:
+            industry_lines.append(f"• {display_name}({code})：{industry_txt}")
 
         price = q.get("price") if q else None
         pct = q.get("pct") if q else None
@@ -1015,10 +1019,7 @@ def main() -> int:
             if price is None:
                 if not q:
                     missing_quotes.append(f"{display_name}({code})")
-                line = f"• [{tag}] {display_name}({code}) 無成交"
-                if industry_txt:
-                    line += f"\n  ↳ 產業：{industry_txt}"
-                quote_lines.append(line)
+                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交")
                 continue
             txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
             alert_pct = item.get("alert_pct")
@@ -1043,10 +1044,7 @@ def main() -> int:
                 ma5_val = (sum(hist_19[-4:]) + price) / 5.0
 
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
-            line = f"• [{tag}] {display_name}({code}) {txt}{ma5_str}"
-            if industry_txt:
-                line += f"\n  ↳ 產業：{industry_txt}"
-            quote_lines.append(line)
+            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
 
         tech_notes = []
         triggered = False
@@ -1208,6 +1206,9 @@ def main() -> int:
         parts.append("🔔 觸發訊號：\n" + "\n".join(alert_lines))
     elif is_manual:
         parts.append("🔔 觸發訊號：目前無標的低於 5MA 或高於上布林通道。")
+
+    if industry_lines:
+        parts.append("🏭 個股產業：\n" + "\n".join(industry_lines))
 
     if warnings:
         parts.append("⚠️ 告警：\n- " + "\n- ".join(warnings))
