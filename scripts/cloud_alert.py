@@ -38,7 +38,7 @@ EXPIRY_KEYS = ("expiry_date", "expire_date", "maturity_date", "due_date", "到�
 
 
 def load_alert_cooldown() -> dict[str, dict[str, float]]:
-    state: dict[str, dict[str, float]] = {"ma5": {}, "boll": {}}
+    state: dict[str, dict[str, float]] = {"ma5": {}, "boll": {}, "pct": {}}
     target = COOLDOWN_PATH if COOLDOWN_PATH.exists() else (LEGACY_MA5_COOLDOWN_PATH if LEGACY_MA5_COOLDOWN_PATH.exists() else None)
     if not target:
         return state
@@ -46,9 +46,10 @@ def load_alert_cooldown() -> dict[str, dict[str, float]]:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return state
-        if "ma5" in raw or "boll" in raw:
+        if "ma5" in raw or "boll" in raw or "pct" in raw:
             state["ma5"] = {str(k): float(v) for k, v in (raw.get("ma5") or {}).items()}
             state["boll"] = {str(k): float(v) for k, v in (raw.get("boll") or {}).items()}
+            state["pct"] = {str(k): float(v) for k, v in (raw.get("pct") or {}).items()}
         else:
             state["ma5"] = {str(k): float(v) for k, v in raw.items()}
     except Exception:
@@ -119,13 +120,18 @@ def filter_due_hits(
     bucket: dict[str, float],
     now_ts: float,
     cooldown_seconds: int = ALERT_COOLDOWN_SECONDS,
+    label: str = "",
 ) -> list[tuple[str, str, float, float, float]]:
     due = []
     for code, display_name, price, ref_val, diff_pct in hits:
         last_ts = bucket.get(code, 0.0)
-        if now_ts - last_ts >= cooldown_seconds:
+        elapsed = now_ts - last_ts
+        if elapsed >= cooldown_seconds:
             due.append((code, display_name, price, ref_val, diff_pct))
             bucket[code] = now_ts
+        else:
+            remain = int(cooldown_seconds - elapsed)
+            print(f"[info] Cooldown skip ({label}) {display_name}({code}), remain={remain}s")
     return due
 
 
@@ -824,6 +830,7 @@ def main() -> int:
     missing_quotes = []
     below_5ma_hits: list[tuple[str, str, float, float, float]] = []
     above_boll_hits: list[tuple[str, str, float, float, float]] = []
+    pct_hits: list[tuple[str, str, float, float, float]] = []
     hourly_signal_by_code: dict[str, list[str]] = {}
 
     for item in portfolio:
@@ -1002,6 +1009,10 @@ def main() -> int:
             if rem_days is not None and rem_days <= 14:
                 tech_notes.append(f"⏳{rem_text}")
                 triggered = True
+        elif pct_hit and pct is not None and price is not None:
+            pct_hits.append((code, display_name, price, float(item.get("alert_pct") or 1.5), pct))
+            triggered = True
+            high_alert = True
 
         if triggered:
             suffix = (" | " + " | ".join(tech_notes)) if tech_notes else ""
@@ -1026,27 +1037,31 @@ def main() -> int:
     if hourly_mode:
         now_ts = now.timestamp()
         cooldown = load_alert_cooldown()
-        due_5ma = filter_due_hits(below_5ma_hits, cooldown["ma5"], now_ts)
-        due_boll = filter_due_hits(above_boll_hits, cooldown["boll"], now_ts)
+        due_5ma = filter_due_hits(below_5ma_hits, cooldown["ma5"], now_ts, label="5MA")
+        due_boll = filter_due_hits(above_boll_hits, cooldown["boll"], now_ts, label="BOLL")
+        due_pct = filter_due_hits(pct_hits, cooldown["pct"], now_ts, label="PCT")
         save_alert_cooldown(cooldown)
 
-        if not due_5ma and not due_boll:
-            print("[info] Hourly mode: no due 5MA or upper Boll alerts, skip Telegram.")
+        if not due_5ma and not due_boll and not due_pct:
+            print("[info] Hourly mode: no due alerts, skip Telegram.")
             return 0
 
         due_5ma_codes = {c for c, *_ in due_5ma}
         due_boll_codes = {c for c, *_ in due_boll}
-        due_codes = due_5ma_codes | due_boll_codes
+        due_pct_codes = {c for c, *_ in due_pct}
+        due_codes = due_5ma_codes | due_boll_codes | due_pct_codes
 
-        # 依 portfolio 順序整理每位標的要顯示的精簡訊號（只留觸發訊號，不重複印股價與 5MA）
+        name_by_code: dict[str, str] = {}
+        for c, n, *_ in due_boll + due_5ma + due_pct:
+            name_by_code[c] = n
+
         compact_by_code: dict[str, list[str]] = {}
         for item in portfolio:
             code = item["id"]
             if code not in due_codes:
                 continue
             segs: list[str] = []
-            raw_parts = hourly_signal_by_code.get(code) or []
-            has_bolt = "⚡" in raw_parts
+            has_bolt = code in due_pct_codes
             if code in due_boll_codes:
                 boll_hit = next((h for h in above_boll_hits if h[0] == code), None)
                 if boll_hit:
@@ -1059,22 +1074,25 @@ def main() -> int:
                     _, _, _, _, diff5 = ma5_hit
                     bolt = "⚡ " if (has_bolt and code not in due_boll_codes) else ""
                     segs.append(f"{bolt}🔻破線({diff5:+.2f}%)")
+            if not segs and has_bolt:
+                pct_hit_row = next((h for h in pct_hits if h[0] == code), None)
+                if pct_hit_row:
+                    _, _, _, _, pct_val = pct_hit_row
+                    segs.append(f"⚡ 漲跌({pct_val:+.2f}%)")
             if segs:
                 compact_by_code[code] = segs
 
         sections = [f"⏱️ 盤中即時追蹤（每小時去重）・{now.strftime('%H:%M')}"]
         if due_boll:
-            lines = []
-            for code, name, *_ in due_boll:
-                sig = " | ".join(compact_by_code.get(code) or [])
-                lines.append(f"• {name}({code}) {sig}".strip())
+            lines = [f"• {name_by_code.get(code, code)}({code}) {' | '.join(compact_by_code.get(code) or [])}".strip() for code, *_ in due_boll]
             sections.append("🚀 高於上布林線：\n" + "\n".join(lines))
         if due_5ma:
-            lines = []
-            for code, name, *_ in due_5ma:
-                sig = " | ".join(compact_by_code.get(code) or [])
-                lines.append(f"• {name}({code}) {sig}".strip())
+            lines = [f"• {name_by_code.get(code, code)}({code}) {' | '.join(compact_by_code.get(code) or [])}".strip() for code, *_ in due_5ma]
             sections.append("🔻 低於 5MA：\n" + "\n".join(lines))
+        only_pct = [c for c in due_pct_codes if c not in due_5ma_codes and c not in due_boll_codes]
+        if only_pct:
+            lines = [f"• {name_by_code.get(code, code)}({code}) {' | '.join(compact_by_code.get(code) or [])}".strip() for code in only_pct]
+            sections.append("⚡ 漲跌幅達標：\n" + "\n".join(lines))
 
         send_telegram("\n\n".join(sections), silent=False)
         return 0
