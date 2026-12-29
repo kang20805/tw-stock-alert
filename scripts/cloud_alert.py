@@ -20,7 +20,15 @@ COOLDOWN_PATH = BASE_DIR.parent / "state" / "alert_cooldown.json"
 LEGACY_MA5_COOLDOWN_PATH = BASE_DIR.parent / "state" / "ma5_cooldown.json"
 HIST_CACHE_PATH = BASE_DIR.parent / "state" / "hist_cache.json"
 NAME_CACHE_PATH = BASE_DIR.parent / "state" / "name_cache.json"
+INDUSTRY_CACHE_PATH = BASE_DIR.parent / "state" / "industry_cache.json"
 ALERT_COOLDOWN_SECONDS = 3600  # 1 小時
+
+DEFAULT_INDUSTRY_MAP: dict[str, str] = {
+    "0050": "台灣大型股 ETF（追蹤臺灣50指數）",
+    "2330": "晶圓代工",
+    "3702": "半導體通路／IC 代理",
+    "2355": "PCB 印刷電路板",
+}
 
 MIS_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -113,6 +121,32 @@ def save_name_cache(mapping: dict[str, str]) -> None:
         NAME_CACHE_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
         print(f"[warn] 寫入名稱快取失敗：{exc}")
+
+
+def load_industry_cache() -> dict[str, str]:
+    merged = dict(DEFAULT_INDUSTRY_MAP)
+    if not INDUSTRY_CACHE_PATH.exists():
+        return merged
+    try:
+        raw = json.loads(INDUSTRY_CACHE_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if str(k).strip() and str(v).strip():
+                    merged[str(k).strip()] = str(v).strip()
+    except Exception:
+        pass
+    return merged
+
+
+def save_industry_cache(mapping: dict[str, str]) -> None:
+    clean = {str(k).strip(): str(v).strip() for k, v in mapping.items() if str(k).strip() and str(v).strip()}
+    if not clean:
+        return
+    try:
+        INDUSTRY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        INDUSTRY_CACHE_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"[warn] 寫入產業快取失敗：{exc}")
 
 
 def filter_due_hits(
@@ -292,6 +326,55 @@ def _extract_title_name(html_text: str, code: str) -> str:
     if len(t) >= 2 and "權證查詢" not in t and "Error" not in t:
         return t
     return ""
+
+
+def fetch_stock_industry_map(needed_codes: set[str], cache: dict[str, str]) -> tuple[dict[str, str], bool]:
+    missing = sorted(c for c in needed_codes if c not in cache)
+    if not missing:
+        return cache, False
+
+    dirty = False
+    openapi_urls = [
+        "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+        "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
+    ]
+    sector_code_map = {
+        "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
+        "05": "電機機械", "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙工業",
+        "10": "鋼鐵工業", "11": "橡膠工業", "12": "汽車工業", "14": "建材營造",
+        "15": "航運業", "16": "觀光餐旅", "17": "金融保險", "18": "貿易百貨",
+        "20": "其他", "21": "化學工業", "22": "生技醫療", "23": "油電燃氣",
+        "24": "半導體業", "25": "電腦及週邊設備業", "26": "光電業", "27": "通信網路業",
+        "28": "電子零組件業", "29": "電子通路業", "30": "資訊服務業", "31": "其他電子業",
+        "32": "文化創意業", "33": "農業科技業", "34": "電子商務", "35": "綠能環保",
+        "36": "數位雲端", "37": "運動休閒", "38": "居家生活",
+    }
+
+    for url in openapi_urls:
+        if not missing:
+            break
+        try:
+            data = http_get_json(url, timeout=12, retries=1)
+            if not isinstance(data, list):
+                continue
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                code = str(row.get("公司代號") or row.get("SecuritiesCompanyCode") or row.get("Code") or "").strip()
+                if code not in missing:
+                    continue
+                raw_ind = str(
+                    row.get("產業別") or row.get("Industry") or row.get("Sector") or row.get("市場別") or ""
+                ).strip()
+                ind_name = sector_code_map.get(raw_ind, raw_ind)
+                if ind_name:
+                    cache[code] = ind_name
+                    dirty = True
+                    missing.remove(code)
+        except Exception as exc:
+            print(f"[warn] 產業別查詢失敗 ({url})：{exc}")
+
+    return cache, dirty
 
 
 def fetch_yahoo_quote(code: str) -> dict | None:
@@ -551,6 +634,7 @@ def normalize_portfolio(raw_list: list) -> list[dict]:
         itype = infer_type(code, item.get("type"))
         item["type"] = itype
         item["name"] = str(item.get("name") or "").strip()
+        item["industry"] = str(item.get("industry") or "").strip()
         item["expiry_date"] = extract_manual_expiry_str(item)
         explicit_mkt = str(item.get("market") or "").strip().lower()
         item["_explicit_market"] = explicit_mkt in ("tse", "otc")
@@ -777,6 +861,10 @@ def main() -> int:
     warrant_codes = {str(item["id"]).strip() for item in portfolio if item["type"] == "warrant"}
     auto_expiry_map, warrant_detail_map = fetch_warrant_info_map(today_tpe, warrant_codes)
 
+    stock_codes = {str(item["id"]).strip() for item in portfolio if item["type"] == "stock"}
+    industry_cache = load_industry_cache()
+    industry_cache, industry_dirty = fetch_stock_industry_map(stock_codes, industry_cache)
+
     try:
         quotes, resolved_mkt = fetch_quotes_auto(portfolio)
     except Exception as exc:
@@ -849,6 +937,7 @@ def main() -> int:
 
         q = quotes.get(code)
         tag = "權" if itype == "warrant" else ("指" if itype == "index" else "股")
+        industry_txt = item.get("industry") or (industry_cache.get(code, "") if itype == "stock" else "")
 
         uid = str(item.get("underlying_id") or "").strip()
         uq = quotes.get(uid) if uid else None
@@ -926,7 +1015,10 @@ def main() -> int:
             if price is None:
                 if not q:
                     missing_quotes.append(f"{display_name}({code})")
-                quote_lines.append(f"• [{tag}] {display_name}({code}) 無成交")
+                line = f"• [{tag}] {display_name}({code}) 無成交"
+                if industry_txt:
+                    line += f"\n  ↳ 產業：{industry_txt}"
+                quote_lines.append(line)
                 continue
             txt = f"{price:.2f} ({pct:+.2f}%)" if pct is not None else f"{price:.2f}"
             alert_pct = item.get("alert_pct")
@@ -951,7 +1043,10 @@ def main() -> int:
                 ma5_val = (sum(hist_19[-4:]) + price) / 5.0
 
             ma5_str = f" | 5MA:{ma5_val:.2f}" if ma5_val is not None else ""
-            quote_lines.append(f"• [{tag}] {display_name}({code}) {txt}{ma5_str}")
+            line = f"• [{tag}] {display_name}({code}) {txt}{ma5_str}"
+            if industry_txt:
+                line += f"\n  ↳ 產業：{industry_txt}"
+            quote_lines.append(line)
 
         tech_notes = []
         triggered = False
@@ -1029,6 +1124,8 @@ def main() -> int:
         save_daily_hist_cache(today_tpe, persisted_hist)
     if name_dirty:
         save_name_cache(name_cache)
+    if industry_dirty:
+        save_industry_cache(industry_cache)
 
     if missing_quotes:
         warnings.append("MIS 缺少報價：" + ", ".join(missing_quotes))
